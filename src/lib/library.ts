@@ -99,6 +99,14 @@ export type ArchiveQuery = {
 export const listArchives = (query: ArchiveQuery) =>
   invoke<ArchiveSummary[]>("list_archives", { query });
 
+export type ArchivePage = {
+  items: ArchiveSummary[];
+  total: number;
+};
+
+export const listArchivePage = (query: ArchiveQuery, offset: number) =>
+  invoke<ArchivePage>("list_archive_page", { query, offset });
+
 export const openInViewer = (archiveId: string) =>
 invoke<void>("open_in_viewer", { archiveId });
 

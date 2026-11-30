@@ -6,7 +6,7 @@ import {
   TagCategory,
   addTag,
   addTagToArchives,
-  listArchives,
+  listArchivePage,
   openInViewer,
   removeTag,
   removeTagFromArchives,
@@ -49,8 +49,14 @@ export function LibraryView({
   highlightedArchiveIds,
 }: Props) {
   const [archives, setArchives] = useState<ArchiveSummary[] | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const loadingMoreRef = useRef(false);
+  const loadGenerationRef = useRef(0);
+  const pageSize = 100;
   useEffect(() => {
-    onCountChange(archives ? archives.length : null);
+    if (archives === null) onCountChange(null);
   }, [archives, onCountChange]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [convertingQueue, setConvertingQueue] = useState<ArchiveSummary[]>([]);
@@ -59,11 +65,21 @@ export function LibraryView({
 
   useEffect(() => {
     let cancelled = false;
-    listArchives(query)
-      .then((result) => {
+    const generation = loadGenerationRef.current + 1;
+    loadGenerationRef.current = generation;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setHasMore(true);
+    setArchives(null);
+    listArchivePage(query, 0)
+      .then((page) => {
         if (!cancelled) {
-          setArchives(result);
-          const visibleIds = new Set(result.map((archive) => archive.archiveId));
+          setArchives(page.items);
+          onCountChange(page.total);
+          setHasMore(page.items.length === pageSize);
+          const visibleIds = new Set(
+            page.items.map((archive) => archive.archiveId),
+          );
           setSelectedIds((current) => current.filter((id) => visibleIds.has(id)));
         }
       })
@@ -76,6 +92,58 @@ export function LibraryView({
       cancelled = true;
     };
   }, [query, version, onError]);
+
+  const loadNextPage = useCallback(async () => {
+    if (
+      !archives ||
+      !hasMore ||
+      loadingMoreRef.current ||
+      archives.length === 0
+    ) {
+      return;
+    }
+    const generation = loadGenerationRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const page = await listArchivePage(query, archives.length);
+      if (loadGenerationRef.current !== generation) return;
+      setArchives((current) => {
+        if (!current) return page.items;
+        const knownIds = new Set(current.map((archive) => archive.archiveId));
+        return [
+          ...current,
+          ...page.items.filter((archive) => !knownIds.has(archive.archiveId)),
+        ];
+      });
+      setHasMore(page.items.length === pageSize);
+    } catch (reason) {
+      if (loadGenerationRef.current === generation) {
+        onError(`アーカイブ一覧の続きを読み込めませんでした: ${String(reason)}`);
+        setHasMore(false);
+      }
+    } finally {
+      if (loadGenerationRef.current === generation) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [archives, hasMore, onError, query]);
+
+  useEffect(() => {
+    const target = loadMoreRef.current;
+    if (!target || !hasMore || !archives) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          void loadNextPage();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [archives, hasMore, loadNextPage]);
 
   const mutate = useCallback(
     async (action: () => Promise<unknown>, failure: string) => {
@@ -302,6 +370,17 @@ export function LibraryView({
           </li>
         ))}
       </ul>
+      {hasMore && (
+        <div
+          aria-label="追加のアーカイブを読み込み中"
+          className="h-12"
+          ref={loadMoreRef}
+        >
+          {loadingMore && (
+            <p className="py-3 text-center text-xs text-slate-500">読み込み中…</p>
+          )}
+        </div>
+      )}
       {selected.length === 1 && (
         <ArchiveDetail
           archive={selected[0]}

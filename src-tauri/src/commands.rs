@@ -126,6 +126,15 @@ pub fn list_archives(
 }
 
 #[tauri::command(async)]
+pub fn list_archive_page(
+    query: library::ArchiveQuery,
+    offset: u64,
+    state: State<'_, AppState>,
+) -> Result<library::ArchivePage, String> {
+    current_service(&state)?.list_archive_page(&query, offset)
+}
+
+#[tauri::command(async)]
 pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<library::TagWithCount>, String> {
     current_service(&state)?.list_tags()
 }

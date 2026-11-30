@@ -59,6 +59,7 @@ pub fn run() {
             commands::open_repository,
             commands::import_archive,
             commands::list_archives,
+            commands::list_archive_page,
             commands::list_tags,
             commands::list_tag_groups,
             commands::create_tag_group,

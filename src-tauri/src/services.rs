@@ -65,6 +65,14 @@ impl LibraryService {
         library::list_archives(&self.repository_root, query)
     }
 
+    pub fn list_archive_page(
+        &self,
+        query: &library::ArchiveQuery,
+        offset: u64,
+    ) -> Result<library::ArchivePage, String> {
+        library::list_archive_page(&self.repository_root, query, offset)
+    }
+
     pub fn list_tags(&self) -> Result<Vec<library::TagWithCount>, String> {
         library::list_tags(&self.repository_root)
     }

@@ -10,6 +10,7 @@ use std::{
 const TAG_CATEGORIES: [&str; 3] = ["author", "series", "classification"];
 const MAX_TAG_NAME_CHARS: usize = 100;
 const RECENT_LIMIT: i64 = 50;
+const ARCHIVE_PAGE_SIZE: u64 = 100;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +107,7 @@ pub enum SortDirection {
     Desc,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ArchiveQuery {
     pub search: Option<String>,
@@ -115,6 +116,17 @@ pub struct ArchiveQuery {
     pub recent_only: bool,
     pub sort_by: SortBy,
     pub sort_direction: SortDirection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePage {
+    pub items: Vec<ArchiveSummary>,
+    pub total: u64,
 }
 
 fn open(repository_root: &Path) -> Result<Connection, String> {
@@ -204,6 +216,16 @@ pub fn list_archives(
     } else {
         format!("{sort_column} {direction}, a.archive_id ASC")
     };
+    let pagination = query
+        .limit
+        .map(|limit| {
+            format!(
+                "LIMIT {} OFFSET {}",
+                limit.min(ARCHIVE_PAGE_SIZE),
+                query.offset.unwrap_or(0).min(i64::MAX as u64)
+            )
+        })
+        .unwrap_or_default();
 
     // タグをカテゴリごとにグループ化し、各カテゴリについて EXISTS 条件を生成
     let tag_filter = if query.tag_ids.is_empty() {
@@ -253,7 +275,8 @@ pub fn list_archives(
                  WHERE (:favorites = 0 OR a.is_favorite = 1)
                    {tag_filter}
                    {search_condition}
-                 ORDER BY {order_by}"
+                 ORDER BY {order_by}
+                 {pagination}"
             )
         };
         (sql, Some(escape_like(search_term)))
@@ -278,7 +301,7 @@ pub fn list_archives(
                  WHERE (:favorites = 0 OR a.is_favorite = 1)
                    {tag_filter}
                  ORDER BY {order_by}
-                 "
+                 {pagination}"
             )
         };
         (sql, None)
@@ -394,6 +417,87 @@ pub fn list_archives(
         }
     }
     Ok(archives)
+}
+
+pub fn list_archive_page(
+    repository_root: &Path,
+    query: &ArchiveQuery,
+    offset: u64,
+) -> Result<ArchivePage, String> {
+    let mut page_query = query.clone();
+    page_query.offset = Some(offset);
+    page_query.limit = Some(ARCHIVE_PAGE_SIZE);
+    let items = list_archives(repository_root, &page_query)?;
+    let total = count_archives(repository_root, query)?;
+    Ok(ArchivePage { items, total })
+}
+
+fn count_archives(repository_root: &Path, query: &ArchiveQuery) -> Result<u64, String> {
+    let connection = open(repository_root)?;
+    let search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let tag_filter = if query.tag_ids.is_empty() {
+        String::new()
+    } else {
+        let tag_by_category = group_tags_by_category(&connection, &query.tag_ids)?;
+        let conditions = tag_by_category
+            .values()
+            .map(|ids| {
+                let ids_str = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                format!(
+                    "EXISTS(SELECT 1 FROM archive_tags x
+                            WHERE x.archive_id = a.archive_id AND x.tag_id IN ({ids_str}))"
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("AND {}", conditions.join(" AND "))
+    };
+    let search_filter = if search.is_some() {
+        "AND (
+            a.original_filename LIKE :search ESCAPE '\\'
+            OR EXISTS (
+                SELECT 1 FROM archive_tags x
+                JOIN tags t ON t.id = x.tag_id
+                WHERE x.archive_id = a.archive_id AND t.name LIKE :search ESCAPE '\\'
+            )
+        )"
+    } else {
+        ""
+    };
+    let limit = if query.recent_only {
+        RECENT_LIMIT
+    } else {
+        i64::MAX
+    };
+    let sql = format!(
+        "SELECT MIN(COUNT(*), {limit}) FROM archives a
+         WHERE (:favorites = 0 OR a.is_favorite = 1)
+           {tag_filter}
+           {search_filter}"
+    );
+    let count = if let Some(search) = search {
+        connection.query_row(
+            &sql,
+            named_params! {
+                ":favorites": query.favorites_only as i64,
+                ":search": escape_like(search),
+            },
+            |row| row.get::<_, i64>(0),
+        )
+    } else {
+        connection.query_row(
+            &sql,
+            named_params! {
+                ":favorites": query.favorites_only as i64,
+            },
+            |row| row.get::<_, i64>(0),
+        )
+    }
+    .map_err(|error| format!("アーカイブ件数を読み取れませんでした: {error}"))?;
+    Ok(count.max(0) as u64)
 }
 
 pub fn backfill_page_counts(repository_root: &Path) -> Result<Vec<String>, String> {
@@ -1299,13 +1403,14 @@ pub fn remove_tag_from_archives_with_revisions(
 #[cfg(test)]
 mod tests {
     use super::{
-        add_tag, add_tag_to_archives, create_tag_group, delete_tag_group, list_archives,
-        list_tag_groups, list_tags, move_tag, move_tag_group, remove_tag, remove_tag_from_archives,
-        rename_tag_group, set_favorite, ArchiveQuery, SortBy, SortDirection, RECENT_LIMIT,
+        add_tag, add_tag_to_archives, create_tag_group, delete_tag_group, list_archive_page,
+        list_archives, list_tag_groups, list_tags, move_tag, move_tag_group, remove_tag,
+        remove_tag_from_archives, rename_tag_group, set_favorite, ArchiveQuery, SortBy,
+        SortDirection, ARCHIVE_PAGE_SIZE, RECENT_LIMIT,
     };
     use crate::database;
     use rusqlite::{params, Connection};
-    use std::path::Path;
+    use std::{collections::HashSet, path::Path};
 
     fn repository_with_archives() -> tempfile::TempDir {
         let repository = tempfile::tempdir().expect("temporary repository");
@@ -1560,6 +1665,47 @@ mod tests {
             .len(),
             RECENT_LIMIT as usize
         );
+    }
+
+    #[test]
+    fn archive_pages_are_limited_to_one_hundred_results() {
+        let repository = repository_with_archives();
+        let connection = Connection::open(repository.path().join("database/library.sqlite3"))
+            .expect("open database");
+        for index in 3..106 {
+            let archive_id = id(index);
+            let filename = format!("page-{index}.cbz");
+            connection
+                .execute(
+                    "INSERT INTO archives (archive_id, original_filename, relative_path, format,
+                        file_size, is_favorite, imported_at)
+                     VALUES (?1, ?2, ?3, 'cbz', 1, 0, '2026-04-01T00:00:00Z')",
+                    params![
+                        archive_id,
+                        filename,
+                        format!("archives/{}/{filename}", &archive_id[..2])
+                    ],
+                )
+                .expect("insert archive");
+        }
+
+        let first =
+            list_archive_page(repository.path(), &ArchiveQuery::default(), 0).expect("first page");
+        let second = list_archive_page(repository.path(), &ArchiveQuery::default(), 100)
+            .expect("second page");
+        assert_eq!(first.total, 106);
+        assert_eq!(second.total, 106);
+        assert_eq!(first.items.len(), ARCHIVE_PAGE_SIZE as usize);
+        assert_eq!(second.items.len(), 6);
+        let first_ids = first
+            .items
+            .iter()
+            .map(|archive| archive.archive_id.as_str())
+            .collect::<HashSet<_>>();
+        assert!(second
+            .items
+            .iter()
+            .all(|archive| !first_ids.contains(archive.archive_id.as_str())));
     }
 
     #[test]
