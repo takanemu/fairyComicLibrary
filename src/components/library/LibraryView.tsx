@@ -51,10 +51,11 @@ export function LibraryView({
   const [archives, setArchives] = useState<ArchiveSummary[] | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const loadingMoreRef = useRef(false);
   const loadGenerationRef = useRef(0);
-  const pageSize = 100;
+  const totalCountRef = useRef(0);
   useEffect(() => {
     if (archives === null) onCountChange(null);
   }, [archives, onCountChange]);
@@ -69,14 +70,16 @@ export function LibraryView({
     loadGenerationRef.current = generation;
     loadingMoreRef.current = false;
     setLoadingMore(false);
+    setLoadMoreError(null);
     setHasMore(true);
     setArchives(null);
     listArchivePage(query, 0)
       .then((page) => {
         if (!cancelled) {
           setArchives(page.items);
+          totalCountRef.current = page.total;
           onCountChange(page.total);
-          setHasMore(page.items.length === pageSize);
+          setHasMore(page.items.length < page.total);
           const visibleIds = new Set(
             page.items.map((archive) => archive.archiveId),
           );
@@ -105,6 +108,7 @@ export function LibraryView({
     const generation = loadGenerationRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
+    setLoadMoreError(null);
     try {
       const page = await listArchivePage(query, archives.length);
       if (loadGenerationRef.current !== generation) return;
@@ -116,11 +120,12 @@ export function LibraryView({
           ...page.items.filter((archive) => !knownIds.has(archive.archiveId)),
         ];
       });
-      setHasMore(page.items.length === pageSize);
+      setHasMore(archives.length + page.items.length < page.total);
     } catch (reason) {
       if (loadGenerationRef.current === generation) {
-        onError(`アーカイブ一覧の続きを読み込めませんでした: ${String(reason)}`);
-        setHasMore(false);
+        const message = `アーカイブ一覧の続きを読み込めませんでした: ${String(reason)}`;
+        setLoadMoreError(message);
+        onError(message);
       }
     } finally {
       if (loadGenerationRef.current === generation) {
@@ -133,6 +138,16 @@ export function LibraryView({
   useEffect(() => {
     const target = loadMoreRef.current;
     if (!target || !hasMore || !archives) return;
+    const scrollRoot = target.closest<HTMLElement>(".overflow-y-auto");
+    const checkPosition = () => {
+      const targetRect = target.getBoundingClientRect();
+      const bottom = scrollRoot
+        ? scrollRoot.getBoundingClientRect().bottom
+        : window.innerHeight;
+      if (targetRect.top <= bottom + 400) {
+        void loadNextPage();
+      }
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0]?.isIntersecting) {
@@ -142,7 +157,13 @@ export function LibraryView({
       { rootMargin: "400px 0px" },
     );
     observer.observe(target);
-    return () => observer.disconnect();
+    scrollRoot?.addEventListener("scroll", checkPosition, { passive: true });
+    window.addEventListener("resize", checkPosition);
+    return () => {
+      observer.disconnect();
+      scrollRoot?.removeEventListener("scroll", checkPosition);
+      window.removeEventListener("resize", checkPosition);
+    };
   }, [archives, hasMore, loadNextPage]);
 
   const mutate = useCallback(
@@ -168,11 +189,39 @@ export function LibraryView({
     }
   };
 
-  const toggleFavorite = (archive: ArchiveSummary) =>
-    mutate(
-      () => setFavorite(archive, !archive.isFavorite),
-      "お気に入りを更新できませんでした",
-    );
+  const toggleFavorite = async (archive: ArchiveSummary) => {
+    const nextFavorite = !archive.isFavorite;
+    try {
+      await setFavorite(archive, nextFavorite);
+      onError(null);
+      if (query.favoritesOnly && !nextFavorite) {
+        setArchives((current) =>
+          current?.filter(
+            (candidate) => candidate.archiveId !== archive.archiveId,
+          ) ?? null,
+        );
+        setSelectedIds((current) =>
+          current.filter((archiveId) => archiveId !== archive.archiveId),
+        );
+        totalCountRef.current = Math.max(0, totalCountRef.current - 1);
+        onCountChange(totalCountRef.current);
+      } else {
+        setArchives((current) =>
+          current?.map((candidate) =>
+            candidate.archiveId === archive.archiveId
+              ? {
+                  ...candidate,
+                  isFavorite: nextFavorite,
+                  revision: candidate.revision + 1,
+                }
+              : candidate,
+          ) ?? null,
+        );
+      }
+    } catch (reason) {
+      onError(`お気に入りを更新できませんでした: ${String(reason)}`);
+    }
+  };
 
   const selectArchive = (archiveId: string, additive: boolean, range: boolean) => {
     if (bulkBusy) return;
@@ -372,12 +421,23 @@ export function LibraryView({
       </ul>
       {hasMore && (
         <div
-          aria-label="追加のアーカイブを読み込み中"
+          aria-label="追加のアーカイブを読み込む"
           className="h-12"
           ref={loadMoreRef}
         >
           {loadingMore && (
             <p className="py-3 text-center text-xs text-slate-500">読み込み中…</p>
+          )}
+          {!loadingMore && loadMoreError && (
+            <div className="flex items-center justify-center py-2">
+              <button
+                className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-white/5"
+                onClick={() => void loadNextPage()}
+                type="button"
+              >
+                続きを再読み込み
+              </button>
+            </div>
           )}
         </div>
       )}
