@@ -1672,7 +1672,7 @@ mod tests {
         let repository = repository_with_archives();
         let connection = Connection::open(repository.path().join("database/library.sqlite3"))
             .expect("open database");
-        for index in 3..106 {
+        for index in 3..206 {
             let archive_id = id(index);
             let filename = format!("page-{index}.cbz");
             connection
@@ -1693,10 +1693,14 @@ mod tests {
             list_archive_page(repository.path(), &ArchiveQuery::default(), 0).expect("first page");
         let second = list_archive_page(repository.path(), &ArchiveQuery::default(), 100)
             .expect("second page");
-        assert_eq!(first.total, 106);
-        assert_eq!(second.total, 106);
+        let third = list_archive_page(repository.path(), &ArchiveQuery::default(), 200)
+            .expect("third page");
+        assert_eq!(first.total, 206);
+        assert_eq!(second.total, 206);
+        assert_eq!(third.total, 206);
         assert_eq!(first.items.len(), ARCHIVE_PAGE_SIZE as usize);
-        assert_eq!(second.items.len(), 6);
+        assert_eq!(second.items.len(), ARCHIVE_PAGE_SIZE as usize);
+        assert_eq!(third.items.len(), 6);
         let first_ids = first
             .items
             .iter()
@@ -1706,6 +1710,16 @@ mod tests {
             .items
             .iter()
             .all(|archive| !first_ids.contains(archive.archive_id.as_str())));
+        let loaded_ids = first
+            .items
+            .iter()
+            .chain(second.items.iter())
+            .map(|archive| archive.archive_id.as_str())
+            .collect::<HashSet<_>>();
+        assert!(third
+            .items
+            .iter()
+            .all(|archive| !loaded_ids.contains(archive.archive_id.as_str())));
     }
 
     #[test]

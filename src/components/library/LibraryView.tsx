@@ -179,13 +179,30 @@ export function LibraryView({
     [onError, onMutated],
   );
 
-  const mutateless = async (action: () => Promise<unknown>, failure: string) => {
+  const openArchive = async (archive: ArchiveSummary) => {
     try {
-      await action();
+      await openInViewer(archive.archiveId);
       onError(null);
-      onMutated();
+      if (query.sortBy === "readCount" || query.sortBy === "lastReadAt") {
+        onMutated();
+        return;
+      }
+      setArchives((current) =>
+        current?.map((candidate) =>
+          candidate.archiveId === archive.archiveId
+            ? {
+                ...candidate,
+                lastReadAt: new Date().toISOString(),
+                readCount: candidate.readCount + 1,
+                revision: candidate.revision + 1,
+              }
+            : candidate,
+        ) ?? null,
+      );
     } catch (reason) {
-      onError(`${failure}: ${String(reason)}`);
+      onError(
+        `ビューアー起動または読書履歴の更新に失敗しました: ${String(reason)}`,
+      );
     }
   };
 
@@ -408,10 +425,7 @@ export function LibraryView({
                 selectArchive(archive.archiveId, additive, range)
               }
               onOpen={() =>
-                mutateless(
-                  () => openInViewer(archive.archiveId),
-                  "ビューアー起動または読書履歴の更新に失敗しました",
-                )
+                void openArchive(archive)
               }
               onToggleFavorite={() => void toggleFavorite(archive)}
               selected={selectedIds.includes(archive.archiveId)}
@@ -447,10 +461,7 @@ export function LibraryView({
           activeTagIds={activeTagIds}
           onToggleTagFilter={onToggleTagFilter}
           onOpen={() =>
-            mutateless(
-              () => openInViewer(selected[0].archiveId),
-              "ビューアー起動または読書履歴の更新に失敗しました",
-            )
+            void openArchive(selected[0])
           }
           onAddTag={(category: TagCategory, name: string) =>
             mutate(

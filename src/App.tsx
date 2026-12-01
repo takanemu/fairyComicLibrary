@@ -424,8 +424,8 @@ function App() {
           const aiChanges = changes.filter((change) => change.source === "mcp");
           if (active && aiChanges.length > 0) {
             setMcpChanges(aiChanges);
+            bumpVersion();
           }
-          bumpVersion();
         }
       } catch (reason) {
         if (active) {
