@@ -284,36 +284,23 @@ impl LibraryService {
             } else {
                 "電子書籍リーダー"
             };
-            let output = std::process::Command::new("xdg-open")
-                .arg(&archive)
-                .output()
-                .map_err(|error| {
-                    format!("OSに関連付けられた{application}を起動できませんでした: {error}")
-                })?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if detail.is_empty() {
-                    format!("OSに関連付けられた{application}を起動できませんでした。対応するアプリを関連付けてください。")
-                } else {
-                    format!("OSに関連付けられた{application}を起動できませんでした: {detail}")
-                });
-            }
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(&archive);
+            spawn_and_reap(
+                &mut command,
+                &format!(
+                    "OSに関連付けられた{application}を起動できませんでした。対応するアプリを関連付けてください"
+                ),
+            )?;
         } else {
             let viewer = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(|dir| dir.join("brave-comic-viewer")))
                 .filter(|path| path.is_file())
                 .ok_or_else(|| "ビューアー（brave-comic-viewer）が見つかりません。".to_string())?;
-            let mut child = std::process::Command::new(viewer)
-                .arg(&archive)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|error| format!("ビューアーを起動できませんでした: {error}"))?;
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+            let mut command = std::process::Command::new(viewer);
+            command.arg(&archive);
+            spawn_and_reap(&mut command, "ビューアーを起動できませんでした")?;
         }
         library::record_read(&self.repository_root, archive_id).map_err(|error| {
             format!("ビューアーは起動しましたが読書履歴を更新できませんでした: {error}")
@@ -340,12 +327,65 @@ impl LibraryService {
     }
 }
 
+fn spawn_and_reap(
+    command: &mut std::process::Command,
+    failure_message: &str,
+) -> Result<(), String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{failure_message}: {error}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    match child.try_wait() {
+        Ok(Some(status)) if !status.success() => return Err(failure_message.to_string()),
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{failure_message}: {error}"));
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LibraryService;
+    use super::{spawn_and_reap, LibraryService};
     use crate::{database, library::ArchiveQuery};
     use rusqlite::Connection;
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn external_application_launch_does_not_wait_for_exit() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 2"]);
+
+        let started = Instant::now();
+        spawn_and_reap(&mut command, "起動できませんでした").expect("spawn sleeper");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the launcher waited for the external process to exit"
+        );
+    }
+
+    #[test]
+    fn external_application_launch_reports_immediate_failure() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exit 7"]);
+
+        let error = spawn_and_reap(&mut command, "起動できませんでした")
+            .expect_err("failed process must be reported");
+
+        assert_eq!(error, "起動できませんでした");
+    }
 
     #[test]
     fn gui_and_mcp_can_share_library_operations() {

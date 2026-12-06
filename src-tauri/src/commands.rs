@@ -336,7 +336,7 @@ pub async fn regenerate_missing_thumbnails(
 }
 
 // ビューアーは同梱バイナリ（externalBin）として本体の実行ファイルと同じ場所に置かれる。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_in_viewer(archive_id: String, state: State<'_, AppState>) -> Result<(), String> {
     current_service(&state)?.open_in_viewer(&archive_id)
 }
