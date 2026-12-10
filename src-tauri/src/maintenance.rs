@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::{
     fs,
@@ -52,6 +52,90 @@ fn describe_missing(label: &str, missing: &[String]) -> Option<String> {
     ))
 }
 
+pub(crate) fn checked_file(root: &Path, relative: &str) -> Result<bool, String> {
+    checked_file_with(root, relative, |path| fs::metadata(path))
+}
+
+fn checked_file_with(
+    root: &Path,
+    relative: &str,
+    metadata: impl FnOnce(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<bool, String> {
+    if !is_safe_relative(relative) {
+        return Err(format!("リポジトリ内の参照パスが不正です（{relative}）。"));
+    }
+    let path = root.join(relative);
+    match metadata(&path) {
+        Ok(metadata) => {
+            let canonical = fs::canonicalize(&path)
+                .map_err(|error| format!("{relative} を確認できませんでした: {error}"))?;
+            if !canonical.starts_with(root) {
+                return Err(format!("{relative} がリポジトリの外を参照しています。"));
+            }
+            Ok(metadata.is_file())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut ancestor = path.parent();
+            while let Some(parent) = ancestor {
+                match fs::canonicalize(parent) {
+                    Ok(canonical) if canonical.starts_with(root) => return Ok(false),
+                    Ok(_) => return Err(format!("{relative} がリポジトリの外を参照しています。")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        ancestor = parent.parent();
+                    }
+                    Err(error) => {
+                        return Err(format!("{relative} を確認できませんでした: {error}"))
+                    }
+                }
+            }
+            Err(format!(
+                "{relative} の親ディレクトリを確認できませんでした。"
+            ))
+        }
+        Err(error) => Err(format!(
+            "{relative} を確認できませんでした: {error}。修復を中止してください。"
+        )),
+    }
+}
+
+// 既存DBを更新する前に、破損や参照先へのI/Oエラーを検出する。
+pub(crate) fn preflight(root: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    if !checked_file(root, DATABASE)? {
+        return Err("リポジトリのDBが見つかりません。".to_string());
+    }
+    let connection = Connection::open_with_flags(
+        root.join(DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("DBを読み取り専用で開けませんでした: {error}"))?;
+    let integrity: String = connection
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|error| format!("DBの整合性を確認できませんでした: {error}"))?;
+    if integrity != "ok" {
+        return Err(format!(
+            "DBの整合性チェックで問題が見つかりました: {integrity}"
+        ));
+    }
+    let mut statement = connection
+        .prepare("SELECT relative_path, thumbnail_relative_path FROM archives")
+        .map_err(|error| format!("アーカイブ情報を確認できませんでした: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|error| format!("アーカイブ情報を確認できませんでした: {error}"))?;
+    for row in rows {
+        crate::repository::check_cancel(cancel)?;
+        let (archive, thumbnail) =
+            row.map_err(|error| format!("アーカイブ情報を読み取れませんでした: {error}"))?;
+        checked_file(root, &archive)?;
+        if let Some(thumbnail) = thumbnail {
+            checked_file(root, &thumbnail)?;
+        }
+    }
+    Ok(())
+}
+
 // 読み込み時の検証。問題があってもリポジトリは開き、内容と対処方法を警告として返す。
 pub fn verify(root: &Path) -> Result<VerificationReport, String> {
     let connection = Connection::open(root.join(DATABASE))
@@ -81,11 +165,11 @@ pub fn verify(root: &Path) -> Result<VerificationReport, String> {
     for row in rows {
         let (archive, thumbnail) =
             row.map_err(|error| format!("アーカイブ情報を読み取れませんでした: {error}"))?;
-        if !is_safe_relative(&archive) || !root.join(&archive).is_file() {
+        if !checked_file(root, &archive)? {
             missing_archives.push(archive);
         }
         if let Some(thumbnail) = thumbnail {
-            if !is_safe_relative(&thumbnail) || !root.join(&thumbnail).is_file() {
+            if !checked_file(root, &thumbnail)? {
                 missing_thumbnails.push(thumbnail);
             }
         }
@@ -822,6 +906,24 @@ mod tests {
         backup, regenerate_missing_thumbnails, set_package_image, unmanage_archives, verify,
     };
     use crate::repository;
+
+    #[test]
+    fn disk_errors_are_not_reported_as_missing_files() {
+        let directory = tempfile::tempdir().expect("directory");
+        for code in [libc::EIO, libc::EUCLEAN, libc::EACCES] {
+            let error = super::checked_file_with(directory.path(), "archives/test", |_| {
+                Err(std::io::Error::from_raw_os_error(code))
+            })
+            .expect_err("disk error must stop repair");
+            assert!(error.contains(&format!("os error {code}")), "{error}");
+        }
+        assert!(
+            !super::checked_file_with(directory.path(), "archives/test", |_| {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .expect("missing file")
+        );
+    }
     use image::{ImageEncoder, RgbImage};
     use rusqlite::Connection;
     use std::fs;

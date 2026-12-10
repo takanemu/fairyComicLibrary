@@ -41,6 +41,55 @@ fn stop_server(mut child: Child) {
 }
 
 #[test]
+fn failed_diagnosis_blocks_an_already_running_mcp_until_reopened() {
+    use std::os::unix::fs::symlink;
+    let repository = tempfile::tempdir().expect("repository");
+    let mut existing = spawn_server(repository.path());
+    send_request(
+        &mut existing,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "get_repository_status", "params": {}
+        }),
+    );
+    let id = "ab".repeat(32);
+    let connection =
+        Connection::open(repository.path().join("database/library.sqlite3")).expect("database");
+    connection.execute(
+        "INSERT INTO archives (archive_id, original_filename, relative_path, format, file_size, imported_at)
+         VALUES (?1, 'loop', 'archives/loop', 'cbz', 1, '2026')",
+        [&id],
+    ).expect("insert");
+    drop(connection);
+    symlink("loop", repository.path().join("archives/loop")).expect("fault");
+    let mut failing = spawn_server(repository.path());
+    drop(failing.stdin.take());
+    assert!(!failing.wait().expect("failed server").success());
+
+    let request = || {
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "set_favorite", "arguments": {
+                "archiveId": id, "isFavorite": true, "expectedRevision": 0
+            }}
+        })
+    };
+    let blocked = send_request(&mut existing, request());
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    std::fs::remove_file(repository.path().join("archives/loop")).expect("remove fault");
+    let mut reopened = spawn_server(repository.path());
+    send_request(
+        &mut reopened,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "get_repository_status", "params": {}
+        }),
+    );
+    stop_server(reopened);
+    let allowed = send_request(&mut existing, request());
+    assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+    stop_server(existing);
+}
+
+#[test]
 fn two_mcp_processes_cannot_overwrite_the_same_revision() {
     let repository = tempfile::tempdir().expect("repository");
     let mut initializer = spawn_server(repository.path());

@@ -12,6 +12,7 @@ use std::{
 pub struct LibraryService {
     repository_root: PathBuf,
     change_source: crate::database::ChangeSource,
+    _repository_guard: Option<Arc<std::fs::File>>,
 }
 
 impl LibraryService {
@@ -19,6 +20,7 @@ impl LibraryService {
         Self {
             repository_root,
             change_source: crate::database::ChangeSource::Gui,
+            _repository_guard: None,
         }
     }
 
@@ -26,7 +28,24 @@ impl LibraryService {
         Self {
             repository_root,
             change_source: crate::database::ChangeSource::Mcp,
+            _repository_guard: None,
         }
+    }
+
+    pub fn locked(repository_root: PathBuf) -> Result<Self, String> {
+        Self::with_lock(repository_root, false)
+    }
+
+    pub fn exclusive(repository_root: PathBuf) -> Result<Self, String> {
+        Self::with_lock(repository_root, true)
+    }
+
+    fn with_lock(repository_root: PathBuf, exclusive: bool) -> Result<Self, String> {
+        let guard = crate::repository::lock_repository(&repository_root, exclusive)?;
+        crate::repository::ensure_healthy(&repository_root)?;
+        let mut service = Self::new(repository_root);
+        service._repository_guard = Some(Arc::new(guard));
+        Ok(service)
     }
 
     pub fn open(repository_path: &Path) -> Result<(Self, repository::RepositoryStatus), String> {

@@ -1,13 +1,13 @@
 use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Cursor, Read},
+    io::{self, BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use zip::ZipArchive;
@@ -20,6 +20,7 @@ const MAX_IMAGE_HEIGHT: u32 = 30_000;
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const AVIF_QUALITY: u8 = 70;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+static RECOVERY_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,14 +60,25 @@ pub enum ConvertOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairProgress {
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub current_id: Option<String>,
+}
+
 struct Reporter<'a> {
     sink: &'a mut dyn FnMut(ConvertProgress),
     last_sent: Option<Instant>,
+    finalizing: bool,
 }
 
 impl Reporter<'_> {
     // 工程の切り替えは間引かず、画像ごとの更新だけを間引く。
     fn send(&mut self, progress: ConvertProgress, force: bool) {
+        self.finalizing |= progress.phase == "finalize";
         let due = self
             .last_sent
             .is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL);
@@ -77,17 +89,33 @@ impl Reporter<'_> {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     original_filename: String,
     original_path: Option<String>,
     relative_path: String,
     format: String,
+    file_size: i64,
     page_count: Option<u64>,
     thumbnail_relative_path: Option<String>,
     is_favorite: i64,
     imported_at: String,
+    converted_from: Option<String>,
     last_read_at: Option<String>,
     read_count: i64,
+    revision: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RecoveryJournal {
+    version: u32,
+    old_id: String,
+    new_id: String,
+    record: Record,
+    new_filename: String,
+    new_archive_relative_path: String,
+    new_thumbnail_relative_path: String,
+    new_size: u64,
 }
 
 struct PlanItem {
@@ -113,8 +141,9 @@ fn load_record(connection: &Connection, archive_id: &str) -> Result<Record, Stri
     }
     connection
         .query_row(
-            "SELECT original_filename, original_path, relative_path, format, page_count,
-                    thumbnail_relative_path, is_favorite, imported_at, last_read_at, read_count
+            "SELECT original_filename, original_path, relative_path, format, file_size,
+                    page_count, thumbnail_relative_path, is_favorite, imported_at,
+                    converted_from, last_read_at, read_count, revision
              FROM archives WHERE archive_id = ?1",
             [archive_id],
             |row| {
@@ -123,14 +152,17 @@ fn load_record(connection: &Connection, archive_id: &str) -> Result<Record, Stri
                     original_path: row.get(1)?,
                     relative_path: row.get(2)?,
                     format: row.get(3)?,
+                    file_size: row.get(4)?,
                     page_count: row
-                        .get::<_, Option<i64>>(4)?
+                        .get::<_, Option<i64>>(5)?
                         .map(|count| count.max(0) as u64),
-                    thumbnail_relative_path: row.get(5)?,
-                    is_favorite: row.get(6)?,
-                    imported_at: row.get(7)?,
-                    last_read_at: row.get(8)?,
-                    read_count: row.get(9)?,
+                    thumbnail_relative_path: row.get(6)?,
+                    is_favorite: row.get(7)?,
+                    imported_at: row.get(8)?,
+                    converted_from: row.get(9)?,
+                    last_read_at: row.get(10)?,
+                    read_count: row.get(11)?,
+                    revision: row.get(12)?,
                 })
             },
         )
@@ -366,12 +398,19 @@ fn new_entry(name: &str) -> sevenz_rust::SevenZArchiveEntry {
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
+    hash_file_with_cancel(path, None)
+}
+
+fn hash_file_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> Result<String, String> {
     let mut reader = BufReader::new(
         File::open(path).map_err(|error| format!("変換結果を開けませんでした: {error}"))?,
     );
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
+        if let Some(cancel) = cancel {
+            crate::repository::check_cancel(cancel)?;
+        }
         let read = reader
             .read(&mut buffer)
             .map_err(|error| format!("変換結果を読み取れませんでした: {error}"))?;
@@ -451,6 +490,9 @@ pub fn convert_archive(
     if !(1..=10).contains(&avif_speed) {
         return Err("AVIF速度は1〜10で指定してください。".to_string());
     }
+    if !is_archive_id(archive_id) {
+        return Err("アーカイブIDが不正です。".to_string());
+    }
     let connection = Connection::open(root.join(DATABASE))
         .map_err(|error| format!("SQLiteデータベースを開けませんでした: {error}"))?;
     let record = load_record(&connection, archive_id)?;
@@ -463,7 +505,7 @@ pub fn convert_archive(
         return Err("アーカイブの保存先パスが不正です。".to_string());
     }
     let source_path = root.join(&record.relative_path);
-    if !source_path.is_file() {
+    if !recovery_file(root, &source_path)? {
         return Err(format!(
             "アーカイブ本体が見つかりません（{}）。",
             record.relative_path
@@ -471,13 +513,17 @@ pub fn convert_archive(
     }
 
     let staging_directory = root.join("archives/.staging");
+    let staging = staging_directory.join(format!("{archive_id}.convert.part"));
+    recovery_file(root, &staging)?;
     fs::create_dir_all(&staging_directory)
         .map_err(|error| format!("変換用一時ディレクトリを作成できませんでした: {error}"))?;
-    let staging = staging_directory.join(format!("{archive_id}.convert.part"));
+    // import_lock で排他済みのため、残っている一時ファイルは前回の中断の残骸であり削除してよい。
+    remove_file_if_present(&staging)?;
 
     let mut reporter = Reporter {
         sink: progress,
         last_sent: None,
+        finalizing: false,
     };
     let result = run_conversion(
         root,
@@ -492,7 +538,13 @@ pub fn convert_archive(
         encode,
         &mut reporter,
     );
-    if !matches!(result, Ok(ConvertOutcome::Converted { .. })) {
+    if matches!(
+        result,
+        Ok(ConvertOutcome::Cancelled
+            | ConvertOutcome::NotSmaller { .. }
+            | ConvertOutcome::Duplicate { .. })
+    ) || (result.is_err() && !reporter.finalizing)
+    {
         let _ = fs::remove_file(&staging);
     }
     result
@@ -650,7 +702,8 @@ fn run_conversion(
     state.phase = "finalize";
     state.cancellable = false;
     reporter.send(state.clone(), true);
-    finalize(
+    crate::repository::set_health_block(root)?;
+    let result = finalize(
         root,
         connection,
         archive_id,
@@ -659,7 +712,36 @@ fn run_conversion(
         source_path,
         staging,
         (original_size, new_size, converted, unchanged),
-    )
+    );
+    match result {
+        Ok(mut outcome) => {
+            if let ConvertOutcome::Converted {
+                warning: Some(warning),
+                ..
+            } = &mut outcome
+            {
+                warning.push_str(" リポジトリを開き直すまで更新を停止します。");
+                return Ok(outcome);
+            }
+            if let Err(error) = crate::repository::clear_health_block(root) {
+                if let ConvertOutcome::Converted { warning, .. } = &mut outcome {
+                    let message = format!(
+                        "変換は完了しましたが、リポジトリの更新停止を解除できませんでした: {error}"
+                    );
+                    *warning = Some(match warning.take() {
+                        Some(previous) => format!("{previous} {message}"),
+                        None => message,
+                    });
+                } else {
+                    return Err(error);
+                }
+            }
+            Ok(outcome)
+        }
+        Err(error) => Err(format!(
+            "{error}。リポジトリを開き直すまで更新を停止します。"
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,24 +779,30 @@ fn finalize(
     let new_filename = format!("{stem}.{extension}");
     let archive_relative = format!("archives/{}/{}", &new_id[..2], new_filename);
     let archive_destination = root.join(&archive_relative);
-    if archive_destination.exists() {
-        return Err(format!(
-            "保存先に同名のファイルが既にあるため確定できません（{archive_relative}）。元のアーカイブはそのまま残しています。"
-        ));
+    recovery_file(root, &archive_destination)?;
+    // 前回の中断で同じ内容のファイルが既に配置されている場合は、それを有効なファイルとして採用する。
+    let archive_already_placed =
+        archive_hash_matches(root, &archive_destination, &new_id, None)?;
+    if !archive_already_placed {
+        ensure_absent(&archive_destination)?;
     }
 
     let thumbnail_relative = format!("thumbnails/{}/{}.webp", &new_id[..2], new_id);
     let thumbnail_destination = root.join(&thumbnail_relative);
     let thumbnail_staging_directory = root.join("thumbnails/.staging");
+    let thumbnail_staging = thumbnail_staging_directory.join(format!("{new_id}.convert.part"));
+    recovery_file(root, &thumbnail_staging)?;
+    recovery_file(root, &thumbnail_destination)?;
     fs::create_dir_all(&thumbnail_staging_directory)
         .map_err(|error| format!("サムネイル用一時ディレクトリを作成できませんでした: {error}"))?;
-    let thumbnail_staging = thumbnail_staging_directory.join(format!("{new_id}.convert.part"));
-    let old_thumbnail = record
-        .thumbnail_relative_path
-        .as_deref()
-        .filter(|path| is_safe_relative(path))
-        .map(|path| root.join(path))
-        .filter(|path| path.is_file());
+    remove_file_if_present(&thumbnail_staging)?;
+    let old_thumbnail = match record.thumbnail_relative_path.as_deref() {
+        Some(path) => {
+            let path = root.join(path);
+            recovery_file(root, &path)?.then_some(path)
+        }
+        None => None,
+    };
     // AVIFは表紙の再抽出に使えないため、既存のサムネイルを新しいIDの名前へ引き継ぐ。
     let thumbnail_ready = match &old_thumbnail {
         Some(path) => fs::copy(path, &thumbnail_staging)
@@ -728,14 +816,57 @@ fn finalize(
         let _ = fs::remove_file(&thumbnail_staging);
         return Err(error);
     }
-
-    let placed = place(staging, &archive_destination)
-        .and_then(|_| place(&thumbnail_staging, &thumbnail_destination));
-    if let Err(error) = placed {
+    let recovery_thumbnail = thumbnail_backup(root, old_id);
+    let backup_result = if recovery_file(root, &recovery_thumbnail)? {
+        if hash_file(&recovery_thumbnail)? == hash_file(&thumbnail_staging)? {
+            Ok(())
+        } else {
+            Err("既存のサムネイル回復コピーが現在の表紙と一致しません。".to_string())
+        }
+    } else {
+        copy_durable(&thumbnail_staging, &recovery_thumbnail)
+    };
+    if let Err(error) = backup_result {
         let _ = fs::remove_file(&thumbnail_staging);
-        let _ = fs::remove_file(&archive_destination);
-        let _ = fs::remove_file(&thumbnail_destination);
-        return Err(error);
+        return Err(format!(
+            "変換前のサムネイル回復コピーを作成できませんでした: {error}"
+        ));
+    }
+
+    let journal_path = match write_recovery_journal(
+        root,
+        &RecoveryJournal {
+            version: 1,
+            old_id: old_id.to_string(),
+            new_id: new_id.clone(),
+            record: record.clone(),
+            new_filename: new_filename.clone(),
+            new_archive_relative_path: archive_relative.clone(),
+            new_thumbnail_relative_path: thumbnail_relative.clone(),
+            new_size,
+        },
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = fs::remove_file(&thumbnail_staging);
+            return Err(error);
+        }
+    };
+
+    if archive_already_placed {
+        remove_file_if_present(staging)?;
+    } else {
+        place(staging, &archive_destination)?;
+    }
+    if recovery_file(root, &thumbnail_destination)? {
+        if hash_file(&thumbnail_destination)? == hash_file(&thumbnail_staging)? {
+            remove_file_if_present(&thumbnail_staging)?;
+        } else {
+            remove_file_if_present(&thumbnail_destination)?;
+            place(&thumbnail_staging, &thumbnail_destination)?;
+        }
+    } else {
+        place(&thumbnail_staging, &thumbnail_destination)?;
     }
 
     let registered = register(
@@ -748,27 +879,29 @@ fn finalize(
         &thumbnail_relative,
         new_size,
     );
-    if let Err(error) = registered {
-        let _ = fs::remove_file(&archive_destination);
-        let _ = fs::remove_file(&thumbnail_destination);
-        return Err(error);
-    }
+    registered?;
 
     let mut leftovers = Vec::new();
-    if let Err(error) = fs::remove_file(source_path) {
+    if let Err(error) = remove_file_if_present(source_path) {
         leftovers.push(format!("元のZIPを削除できませんでした: {error}"));
     }
-    if let Some(path) = &old_thumbnail {
-        if let Err(error) = fs::remove_file(path) {
-            leftovers.push(format!("旧サムネイルを削除できませんでした: {error}"));
+    if leftovers.is_empty() {
+        if let Some(path) = &old_thumbnail {
+            if let Err(error) = remove_file_if_present(path) {
+                leftovers.push(format!("旧サムネイルを削除できませんでした: {error}"));
+            }
         }
     }
-    for path in [Some(source_path), old_thumbnail.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(parent) = path.parent() {
-            let _ = fs::remove_dir(parent);
+    if leftovers.is_empty() {
+        if let Err(error) = remove_recovery_journal(&journal_path) {
+            leftovers.push(format!("変換回復情報を削除できませんでした: {error}"));
+        }
+    }
+    if leftovers.is_empty() {
+        if let Err(error) = remove_file_if_present(&recovery_thumbnail) {
+            leftovers.push(format!(
+                "サムネイル回復コピーを削除できませんでした: {error}"
+            ));
         }
     }
 
@@ -781,7 +914,7 @@ fn finalize(
         unchanged_entries: unchanged,
         warning: (!leftovers.is_empty()).then(|| {
             format!(
-                "変換は完了しましたが、{} 手動で削除してください。",
+                "変換は完了しましたが、{} データを保全し、必要に応じてファイルシステムを点検してください。",
                 leftovers.join(" ")
             )
         }),
@@ -794,8 +927,37 @@ fn place(from: &Path, to: &Path) -> Result<(), String> {
         .ok_or_else(|| "保存先を作成できませんでした。".to_string())?
         .to_path_buf();
     fs::create_dir_all(&directory)
-        .and_then(|_| fs::rename(from, to))
-        .map_err(|error| format!("ファイルを保存先へ配置できませんでした: {error}"))
+        .and_then(|_| fs::hard_link(from, to))
+        .map_err(|error| format!("ファイルを保存先へ配置できませんでした: {error}"))?;
+    sync_file(to)?;
+    sync_directory(&directory)?;
+    remove_file_if_present(from)
+}
+
+fn ensure_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!(
+            "ファイルが既に存在するため上書きできません: {}",
+            path.display()
+        )),
+        Err(error) => Err(format!(
+            "{} を確認できませんでした: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("{} を永続化できませんでした: {error}", path.display()))
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("{} を永続化できませんでした: {error}", path.display()))
 }
 
 // 新しい行の追加・タグとお気に入りの引き継ぎ・旧行の削除を1つのトランザクションで確定する。
@@ -825,8 +987,8 @@ fn register(
             "INSERT INTO archives (
                 archive_id, original_filename, original_path, relative_path, format,
                 file_size, thumbnail_relative_path, is_favorite, imported_at, converted_from,
-                page_count, last_read_at, read_count
-             ) VALUES (?1, ?2, ?3, ?4, '7z', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                page_count, last_read_at, read_count, revision
+             ) VALUES (?1, ?2, ?3, ?4, '7z', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 new_id,
                 filename,
@@ -840,6 +1002,7 @@ fn register(
                 page_count,
                 record.last_read_at,
                 record.read_count,
+                record.revision,
             ],
         )?;
         transaction.execute(
@@ -858,10 +1021,1068 @@ fn register(
         .map_err(|error| format!("DBへの記録を確定できませんでした: {error}"))
 }
 
+const RECOVERY_DIRECTORY: &str = "database/.conversion-recovery";
+
+fn recovery_directory(root: &Path) -> PathBuf {
+    root.join(RECOVERY_DIRECTORY)
+}
+
+fn thumbnail_backup(root: &Path, old_id: &str) -> PathBuf {
+    recovery_directory(root).join(format!("{old_id}.thumbnail.webp"))
+}
+
+fn write_recovery_journal(root: &Path, journal: &RecoveryJournal) -> Result<PathBuf, String> {
+    let directory = recovery_directory(root);
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("変換回復情報のディレクトリを作成できませんでした: {error}"))?;
+    sync_directory(&root.join("database"))?;
+    let destination = directory.join(format!("{}.json", journal.new_id));
+    let temporary = directory.join(format!(
+        "{}.{}.{}.tmp",
+        journal.new_id,
+        std::process::id(),
+        RECOVERY_COPY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let serialized = serde_json::to_vec_pretty(journal)
+        .map_err(|error| format!("変換回復情報を作成できませんでした: {error}"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("変換回復情報を書き込めませんでした: {error}"))?;
+    file.write_all(&serialized)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("変換回復情報を永続化できませんでした: {error}"))?;
+    fs::hard_link(&temporary, &destination)
+        .map_err(|error| format!("変換回復情報を確定できませんでした: {error}"))?;
+    sync_directory(&directory)?;
+    remove_file_if_present(&temporary)?;
+    Ok(destination)
+}
+
+fn remove_recovery_journal(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    }
+    path.parent().map(sync_directory).unwrap_or_else(|| Ok(()))
+}
+
+fn row_exists(connection: &Connection, archive_id: &str) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archives WHERE archive_id = ?1)",
+            [archive_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(|error| format!("変換状態を確認できませんでした: {error}"))
+}
+
+fn recovery_file(root: &Path, path: &Path) -> Result<bool, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| format!("リポジトリ外のパスです: {}", path.display()))?;
+    let relative = relative
+        .to_str()
+        .ok_or_else(|| "パスが不正です。".to_string())?;
+    crate::maintenance::checked_file(root, relative)
+}
+
+fn archive_hash_matches(
+    root: &Path,
+    path: &Path,
+    expected_id: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, String> {
+    if !recovery_file(root, path)? {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            hash_file_with_cancel(path, cancel).map(|actual| actual == expected_id)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "{} を確認できませんでした: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn copy_durable(from: &Path, to: &Path) -> Result<(), String> {
+    let directory = to
+        .parent()
+        .ok_or_else(|| "保存先ディレクトリを確認できませんでした。".to_string())?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("保存先ディレクトリを作成できませんでした: {error}"))?;
+    let mut input =
+        File::open(from).map_err(|error| format!("復元元を読み取れませんでした: {error}"))?;
+    let temporary = directory.join(format!(
+        ".{}.{}.{}.recovery.part",
+        to.file_name()
+            .ok_or_else(|| "保存先名が不正です。".to_string())?
+            .to_string_lossy(),
+        std::process::id(),
+        RECOVERY_COPY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("復元用一時ファイルを作成できませんでした: {error}"))?;
+    io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .map_err(|error| format!("ファイルを復元できませんでした: {error}"))?;
+    fs::hard_link(&temporary, to)
+        .map_err(|error| format!("復元先にファイルを配置できませんでした: {error}"))?;
+    sync_directory(directory)?;
+    remove_file_if_present(&temporary)
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => path.parent().map(sync_directory).unwrap_or_else(|| Ok(())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "{} を削除できませんでした: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn rollback_conversion(
+    connection: &Connection,
+    old_id: &str,
+    new_id: &str,
+    record: &Record,
+) -> Result<(), String> {
+    if !is_safe_relative(&record.relative_path) {
+        return Err("旧アーカイブの保存先パスが不正です。".to_string());
+    }
+    if record
+        .thumbnail_relative_path
+        .as_deref()
+        .is_some_and(|path| !is_safe_relative(path))
+    {
+        return Err("旧サムネイルの保存先パスが不正です。".to_string());
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("変換のロールバックを開始できませんでした: {error}"))?;
+    let page_count = record
+        .page_count
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| "ページ数がDBで扱える範囲を超えています。".to_string())?;
+    let work = (|| -> rusqlite::Result<()> {
+        transaction.execute(
+            "INSERT INTO archives (
+                archive_id, original_filename, original_path, relative_path, format,
+                file_size, thumbnail_relative_path, is_favorite, imported_at, converted_from,
+                page_count, last_read_at, read_count, revision
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                old_id,
+                record.original_filename,
+                record.original_path,
+                record.relative_path,
+                record.format,
+                record.file_size,
+                record.thumbnail_relative_path,
+                record.is_favorite,
+                record.imported_at,
+                record.converted_from,
+                page_count,
+                record.last_read_at,
+                record.read_count,
+                record.revision,
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO archive_tags (archive_id, tag_id)
+             SELECT ?1, tag_id FROM archive_tags WHERE archive_id = ?2",
+            params![old_id, new_id],
+        )?;
+        transaction.execute("DELETE FROM archive_tags WHERE archive_id = ?1", [new_id])?;
+        transaction.execute("DELETE FROM archives WHERE archive_id = ?1", [new_id])?;
+        Ok(())
+    })();
+    work.map_err(|error| format!("変換のDB状態を元に戻せませんでした: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("変換のロールバックを確定できませんでした: {error}"))
+}
+
+fn restore_old_thumbnail_from_new(
+    root: &Path,
+    record: &Record,
+    new_thumbnail_relative_path: &str,
+) -> Result<(), String> {
+    let Some(old_relative) = record.thumbnail_relative_path.as_deref() else {
+        return Ok(());
+    };
+    if !is_safe_relative(old_relative) {
+        return Err("旧サムネイルの保存先パスが不正です。".to_string());
+    }
+    let old_path = root.join(old_relative);
+    if recovery_file(root, &old_path)? {
+        return Ok(());
+    }
+    let new_path = root.join(new_thumbnail_relative_path);
+    if !recovery_file(root, &new_path)? {
+        return Ok(());
+    }
+    copy_durable(&new_path, &old_path)
+}
+
+fn create_recovery_thumbnail(
+    root: &Path,
+    archive: &Path,
+    format: &str,
+    archive_id: &str,
+    relative_path: &str,
+) -> Result<(), String> {
+    if !is_safe_relative(relative_path) {
+        return Err("サムネイルの保存先パスが不正です。".to_string());
+    }
+    let staging_directory = root.join("thumbnails/.staging");
+    let staging = staging_directory.join(format!("{archive_id}.recovery.part"));
+    recovery_file(root, &staging)?;
+    fs::create_dir_all(&staging_directory).map_err(|error| {
+        format!("サムネイル再作成用ディレクトリを作成できませんでした: {error}")
+    })?;
+    ensure_absent(&staging)?;
+    if let Err(error) = crate::thumbnails::create_thumbnail(archive, format, &staging) {
+        let _ = fs::remove_file(&staging);
+        return Err(error);
+    }
+    let destination = root.join(relative_path);
+    recovery_file(root, &destination)?;
+    place(&staging, &destination)
+}
+
+fn recover_journal(
+    root: &Path,
+    connection: &Connection,
+    path: &Path,
+    journal: &RecoveryJournal,
+) -> Result<Vec<String>, String> {
+    if journal.version != 1
+        || !is_archive_id(&journal.old_id)
+        || !is_archive_id(&journal.new_id)
+        || !is_safe_relative(&journal.record.relative_path)
+        || !is_safe_relative(&journal.new_archive_relative_path)
+        || !is_safe_relative(&journal.new_thumbnail_relative_path)
+    {
+        return Err("変換回復情報の内容が不正です。".to_string());
+    }
+
+    let old_exists = row_exists(connection, &journal.old_id)?;
+    let new_exists = row_exists(connection, &journal.new_id)?;
+    let old_archive = root.join(&journal.record.relative_path);
+    let new_archive = root.join(&journal.new_archive_relative_path);
+    let new_thumbnail = root.join(&journal.new_thumbnail_relative_path);
+    let warnings = Vec::new();
+
+    if old_exists && !new_exists {
+        if !archive_hash_matches(root, &old_archive, &journal.old_id, None)? {
+            return Ok(vec!["旧アーカイブが見つからないかハッシュが一致しないため、中断前の状態を復元できません。".to_string()]);
+        }
+        remove_recovery_journal(path)?;
+        return Ok(warnings);
+    }
+
+    if new_exists && !old_exists {
+        if archive_hash_matches(root, &new_archive, &journal.new_id, None)? {
+            if !recovery_file(root, &new_thumbnail)? {
+                let backup = thumbnail_backup(root, &journal.old_id);
+                if recovery_file(root, &backup)? {
+                    copy_durable(&backup, &new_thumbnail)?;
+                } else {
+                    restore_old_thumbnail_from_new(
+                        root,
+                        &journal.record,
+                        &journal.new_thumbnail_relative_path,
+                    )?;
+                }
+                if let Some(old_relative) = journal.record.thumbnail_relative_path.as_deref() {
+                    let old_path = root.join(old_relative);
+                    if !recovery_file(root, &new_thumbnail)? && recovery_file(root, &old_path)? {
+                        copy_durable(&old_path, &new_thumbnail)?;
+                    }
+                }
+            }
+            if !recovery_file(root, &new_thumbnail)? {
+                return Ok(vec![
+                    "変換前のサムネイルが見つからないため、変換後のサムネイルを復元できません。バックアップからコピーしてください。".to_string(),
+                ]);
+            }
+            remove_recovery_journal(path)?;
+            return Ok(warnings);
+        }
+
+        if archive_hash_matches(root, &old_archive, &journal.old_id, None)? {
+            restore_old_thumbnail_from_new(
+                root,
+                &journal.record,
+                &journal.new_thumbnail_relative_path,
+            )?;
+            let mut recovered_record = journal.record.clone();
+            let current_record = load_record(connection, &journal.new_id)?;
+            recovered_record.is_favorite = current_record.is_favorite;
+            recovered_record.last_read_at = current_record.last_read_at;
+            recovered_record.read_count = current_record.read_count;
+            recovered_record.revision = current_record.revision;
+            let old_thumbnail_relative = recovered_record
+                .thumbnail_relative_path
+                .clone()
+                .unwrap_or_else(|| {
+                    format!(
+                        "thumbnails/{}/{}.webp",
+                        &journal.old_id[..2],
+                        journal.old_id
+                    )
+                });
+            if !recovery_file(root, &root.join(&old_thumbnail_relative))? {
+                create_recovery_thumbnail(
+                    root,
+                    &old_archive,
+                    &recovered_record.format,
+                    &journal.old_id,
+                    &old_thumbnail_relative,
+                )?;
+            }
+            recovered_record.thumbnail_relative_path = Some(old_thumbnail_relative);
+            rollback_conversion(
+                connection,
+                &journal.old_id,
+                &journal.new_id,
+                &recovered_record,
+            )?;
+            remove_recovery_journal(path)?;
+            return Ok(warnings);
+        }
+        return Ok(vec!["変換前後のアーカイブが見つからないかハッシュが一致しないため、状態を自動修復できません。".to_string()]);
+    }
+
+    Ok(vec![
+        "変換前後のDB状態が同時に存在するか、どちらも存在しません。".to_string(),
+    ])
+}
+
+fn recover_journals(
+    root: &Path,
+    connection: &Connection,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> Result<Vec<String>, String> {
+    let directory = recovery_directory(root);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("変換回復情報を読み取れませんでした: {error}")),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("変換回復情報を読み取れませんでした: {error}"))?
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    let total = paths.len() as u64;
+    progress(RepairProgress {
+        phase: "recover_journals",
+        done: 0,
+        total,
+        current_id: None,
+    });
+    let mut warnings = Vec::new();
+    for (index, path) in paths.into_iter().enumerate() {
+        crate::repository::check_cancel(cancel)?;
+        progress(RepairProgress {
+            phase: "recover_journals",
+            done: index as u64,
+            total,
+            current_id: path.file_stem().map(|id| id.to_string_lossy().into_owned()),
+        });
+        let result = (|| -> Result<Vec<String>, String> {
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("変換回復情報を読み取れませんでした: {error}"))?;
+            let journal: RecoveryJournal = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("変換回復情報の形式が不正です: {error}"))?;
+            recover_journal(root, connection, &path, &journal)
+        })();
+        match result {
+            Ok(recovery_warnings) => {
+                warnings.extend(recovery_warnings.into_iter().map(|warning| {
+                    format!(
+                        "中断した変換を自動修復できませんでした（{}）: {warning}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("?")
+                    )
+                }))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "中断した変換を自動修復できませんでした（{}）: {error}",
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("?")
+                ))
+            }
+        }
+    }
+    progress(RepairProgress {
+        phase: "recover_journals",
+        done: total,
+        total,
+        current_id: None,
+    });
+    Ok(warnings)
+}
+
+fn legacy_old_filename(filename: &str) -> Option<String> {
+    let path = Path::new(filename);
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let old_extension = match extension.as_str() {
+        "7z" => "zip",
+        "cb7" => "cbz",
+        _ => return None,
+    };
+    let stem = path.file_stem()?.to_str()?;
+    Some(format!("{stem}.{old_extension}"))
+}
+
+fn find_archive_by_hash(
+    root: &Path,
+    archive_id: &str,
+    expected_relative: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<PathBuf>, String> {
+    let expected = root.join(expected_relative);
+    if archive_hash_matches(root, &expected, archive_id, cancel)? {
+        return Ok(Some(expected));
+    }
+    let mut directories = vec![root.join("archives").join(&archive_id[..2])];
+    if let Some(parent) = expected.parent() {
+        if !directories.iter().any(|directory| directory == parent) {
+            directories.push(parent.to_path_buf());
+        }
+    }
+    for directory in directories {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "{} を読み取れませんでした: {error}",
+                    directory.display()
+                ))
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "{} の項目を読み取れませんでした: {error}",
+                    directory.display()
+                )
+            })?;
+            let path = entry.path();
+            if archive_hash_matches(root, &path, archive_id, cancel)? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn preflight_read(root: &Path, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    if recovery_file(root, path)? {
+        hash_file_with_cancel(path, Some(cancel))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_recovery(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> Result<(), String> {
+    use rusqlite::OpenFlags;
+    let connection = Connection::open_with_flags(
+        root.join(DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("変換状態のDBを読み取れませんでした: {error}"))?;
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| format!("DBのバージョンを確認できませんでした: {error}"))?;
+    if version > crate::database::CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "DBスキーマのバージョン {version} には対応していません。アプリを更新してください。"
+        ));
+    }
+    let directory = recovery_directory(root);
+    recovery_file(root, &directory)?;
+    match fs::read_dir(&directory) {
+        Ok(entries) => {
+            let mut paths = Vec::new();
+            for entry in entries {
+                crate::repository::check_cancel(cancel)?;
+                let path = entry
+                    .map_err(|error| format!("回復情報を読み取れませんでした: {error}"))?
+                    .path();
+                if path.extension().and_then(|value| value.to_str()) == Some("json") {
+                    paths.push(path);
+                }
+            }
+            let total = paths.len() as u64;
+            for (index, path) in paths.into_iter().enumerate() {
+                crate::repository::check_cancel(cancel)?;
+                progress(RepairProgress {
+                    phase: "diagnose_journals",
+                    done: index as u64,
+                    total,
+                    current_id: path
+                        .file_stem()
+                        .map(|value| value.to_string_lossy().into_owned()),
+                });
+                if !recovery_file(root, &path)? {
+                    return Err(format!(
+                        "回復情報が通常ファイルではありません: {}",
+                        path.display()
+                    ));
+                }
+                let journal: RecoveryJournal = serde_json::from_slice(
+                    &fs::read(&path)
+                        .map_err(|error| format!("回復情報を読み取れませんでした: {error}"))?,
+                )
+                .map_err(|error| format!("回復情報の形式が不正です: {error}"))?;
+                if journal.version != 1
+                    || !is_archive_id(&journal.old_id)
+                    || !is_archive_id(&journal.new_id)
+                    || !is_safe_relative(&journal.record.relative_path)
+                    || !is_safe_relative(&journal.new_archive_relative_path)
+                    || !is_safe_relative(&journal.new_thumbnail_relative_path)
+                    || journal
+                        .record
+                        .thumbnail_relative_path
+                        .as_deref()
+                        .is_some_and(|path| !is_safe_relative(path))
+                {
+                    return Err("変換回復情報の内容が不正です。".to_string());
+                }
+                for path in [
+                    Some(root.join(&journal.record.relative_path)),
+                    Some(root.join(&journal.new_archive_relative_path)),
+                    Some(root.join(&journal.new_thumbnail_relative_path)),
+                    Some(thumbnail_backup(root, &journal.old_id)),
+                    journal
+                        .record
+                        .thumbnail_relative_path
+                        .as_ref()
+                        .map(|path| root.join(path)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    preflight_read(root, &path, cancel)?;
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("変換回復情報を読み取れませんでした: {error}")),
+    }
+    if version < 2 {
+        return Ok(());
+    }
+    let total: u64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM archives WHERE converted_from IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("変換済みアーカイブを確認できませんでした: {error}"))?;
+    let mut statement = connection.prepare(
+        "SELECT archive_id, converted_from, original_filename, relative_path, file_size, thumbnail_relative_path
+         FROM archives WHERE converted_from IS NOT NULL",
+    ).map_err(|error| format!("変換済みアーカイブを確認できませんでした: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(|error| format!("変換済みアーカイブを確認できませんでした: {error}"))?;
+    for (index, row) in rows.enumerate() {
+        crate::repository::check_cancel(cancel)?;
+        let (new_id, old_id, filename, relative, size, thumbnail) =
+            row.map_err(|error| format!("変換済みアーカイブを読み取れませんでした: {error}"))?;
+        progress(RepairProgress {
+            phase: "diagnose_legacy",
+            done: index as u64,
+            total,
+            current_id: Some(new_id.clone()),
+        });
+        if !is_archive_id(&new_id) || !is_archive_id(&old_id) {
+            return Err("変換済みアーカイブのIDが不正です。".to_string());
+        }
+        let archive = root.join(&relative);
+        let present = recovery_file(root, &archive)?;
+        let size_matches = if present {
+            i64::try_from(
+                fs::metadata(&archive)
+                    .map_err(|error| format!("アーカイブを確認できませんでした: {error}"))?
+                    .len(),
+            )
+            .ok()
+                == Some(size)
+        } else {
+            false
+        };
+        let thumbnail_present = match &thumbnail {
+            Some(relative) => recovery_file(root, &root.join(relative))?,
+            None => false,
+        };
+        if !size_matches || !thumbnail_present {
+            find_archive_by_hash(root, &new_id, &relative, Some(cancel))?;
+            if let Some(old_filename) = legacy_old_filename(&filename) {
+                let old_relative = format!("archives/{}/{old_filename}", &old_id[..2]);
+                find_archive_by_hash(root, &old_id, &old_relative, Some(cancel))?;
+            }
+            preflight_read(
+                root,
+                &root.join(format!("thumbnails/{}/{old_id}.webp", &old_id[..2])),
+                cancel,
+            )?;
+            if let Some(relative) = thumbnail {
+                preflight_read(root, &root.join(relative), cancel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recover_legacy_conversions(
+    root: &Path,
+    connection: &Connection,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> Result<Vec<String>, String> {
+    let candidates = (|| -> Result<Vec<(String, String)>, String> {
+        let mut statement = connection
+            .prepare(
+                "SELECT archive_id, converted_from, relative_path, file_size,
+                        thumbnail_relative_path
+                 FROM archives WHERE converted_from IS NOT NULL",
+            )
+            .map_err(|error| format!("変換済みアーカイブを確認できませんでした: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(|error| format!("変換済みアーカイブを確認できませんでした: {error}"))?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            crate::repository::check_cancel(cancel)?;
+            let (new_id, old_id, relative_path, file_size, thumbnail_relative_path) =
+                row.map_err(|error| format!("変換済みアーカイブを読み取れませんでした: {error}"))?;
+            let archive_path = root.join(&relative_path);
+            let archive_invalid = if recovery_file(root, &archive_path)? {
+                let metadata = fs::metadata(&archive_path)
+                    .map_err(|error| format!("アーカイブを確認できませんでした: {error}"))?;
+                i64::try_from(metadata.len()).ok() != Some(file_size)
+            } else {
+                true
+            };
+            let thumbnail_missing = match thumbnail_relative_path.as_deref() {
+                Some(path) => !recovery_file(root, &root.join(path))?,
+                None => true,
+            };
+            if archive_invalid || thumbnail_missing {
+                candidates.push((new_id, old_id));
+            }
+        }
+        Ok(candidates)
+    })();
+    let candidates = candidates?;
+
+    let mut warnings = Vec::new();
+    let total = candidates.len() as u64;
+    progress(RepairProgress {
+        phase: "recover_legacy",
+        done: 0,
+        total,
+        current_id: None,
+    });
+    for (index, (new_id, old_id)) in candidates.into_iter().enumerate() {
+        crate::repository::check_cancel(cancel)?;
+        progress(RepairProgress {
+            phase: "recover_legacy",
+            done: index as u64,
+            total,
+            current_id: Some(new_id.clone()),
+        });
+        if !is_archive_id(&old_id) || !is_archive_id(&new_id) {
+            continue;
+        }
+        let repair = (|| -> Result<Vec<String>, String> {
+            let current_record = load_record(connection, &new_id)?;
+            let old_thumbnail_relative = format!("thumbnails/{}/{}.webp", &old_id[..2], old_id);
+            let found_new_archive = if is_safe_relative(&current_record.relative_path) {
+                find_archive_by_hash(root, &new_id, &current_record.relative_path, None)?
+            } else {
+                None
+            };
+            if let Some(new_archive) = found_new_archive {
+                let found_relative = new_archive
+                    .strip_prefix(root)
+                    .map_err(|_| {
+                        "変換済みアーカイブのパスを相対パスへ変換できませんでした。".to_string()
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
+                let default_thumbnail_relative =
+                    format!("thumbnails/{}/{}.webp", &new_id[..2], new_id);
+                let stored_thumbnail_relative = current_record
+                    .thumbnail_relative_path
+                    .as_deref()
+                    .filter(|path| is_safe_relative(path));
+                let new_thumbnail_relative =
+                    stored_thumbnail_relative.unwrap_or(&default_thumbnail_relative);
+                let new_thumbnail = root.join(new_thumbnail_relative);
+                let old_thumbnail = root.join(&old_thumbnail_relative);
+                if !recovery_file(root, &new_thumbnail)? && recovery_file(root, &old_thumbnail)? {
+                    copy_durable(&old_thumbnail, &new_thumbnail)?;
+                }
+                if !recovery_file(root, &new_thumbnail)? {
+                    return Ok(vec![format!(
+                        "変換前のサムネイルが見つからないため、{new_id} のサムネイルを復元できません。バックアップからコピーしてください。"
+                    )]);
+                }
+                connection
+                    .execute(
+                        "UPDATE archives SET relative_path = ?1, thumbnail_relative_path = ?2 WHERE archive_id = ?3",
+                        params![found_relative, new_thumbnail_relative, new_id],
+                    )
+                    .map_err(|error| format!("復元結果をDBへ記録できませんでした: {error}"))?;
+                return Ok(Vec::new());
+            }
+            let mut old_record = current_record.clone();
+            let Some(old_filename) = legacy_old_filename(&old_record.original_filename) else {
+                return Ok(Vec::new());
+            };
+            old_record.original_filename = old_filename.clone();
+            old_record.relative_path = format!("archives/{}/{}", &old_id[..2], old_filename);
+            old_record.format = if old_filename.ends_with(".cbz") {
+                "cbz".to_string()
+            } else {
+                "zip".to_string()
+            };
+            old_record.converted_from = None;
+            let Some(old_archive) =
+                find_archive_by_hash(root, &old_id, &old_record.relative_path, None)?
+            else {
+                return Ok(vec![format!(
+                    "新しいID（{new_id}）と元のID（{old_id}）のいずれにも一致するアーカイブが見つかりません。"
+                )]);
+            };
+            old_record.relative_path = old_archive
+                .strip_prefix(root)
+                .map_err(|_| "旧アーカイブのパスを相対パスへ変換できませんでした。".to_string())?
+                .to_string_lossy()
+                .into_owned();
+            if let Some(new_thumbnail_relative) = current_record.thumbnail_relative_path.as_deref()
+            {
+                let old_thumbnail = root.join(&old_thumbnail_relative);
+                let new_thumbnail = root.join(new_thumbnail_relative);
+                if !recovery_file(root, &old_thumbnail)? && recovery_file(root, &new_thumbnail)? {
+                    copy_durable(&new_thumbnail, &old_thumbnail)?;
+                }
+            }
+            let old_thumbnail = root.join(&old_thumbnail_relative);
+            if !recovery_file(root, &old_thumbnail)? {
+                create_recovery_thumbnail(
+                    root,
+                    &old_archive,
+                    &old_record.format,
+                    &old_id,
+                    &old_thumbnail_relative,
+                )?;
+            }
+            old_record.thumbnail_relative_path = Some(old_thumbnail_relative);
+            old_record.file_size = i64::try_from(
+                fs::metadata(&old_archive)
+                    .map_err(|error| format!("旧アーカイブを確認できませんでした: {error}"))?
+                    .len(),
+            )
+            .map_err(|_| "旧アーカイブのサイズがDBで扱える範囲を超えています。".to_string())?;
+            rollback_conversion(connection, &old_id, &new_id, &old_record)?;
+            Ok(Vec::new())
+        })();
+        match repair {
+            Ok(recovery_warnings) => warnings.extend(recovery_warnings),
+            Err(error) => {
+                return Err(format!(
+                    "中断した変換の旧ファイルを自動修復できませんでした（{}…）: {error}",
+                    &new_id[..8]
+                ))
+            }
+        }
+    }
+    progress(RepairProgress {
+        phase: "recover_legacy",
+        done: total,
+        total,
+        current_id: None,
+    });
+    Ok(warnings)
+}
+
+/// 変換確定で中断した場合に、DBとファイルを旧状態または新状態へ自動的に揃える。
+pub fn repair_interrupted_conversions_with_progress(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> Result<Vec<String>, String> {
+    let connection = Connection::open(root.join(DATABASE))
+        .map_err(|error| format!("変換状態を自動修復するためのDBを開けませんでした: {error}"))?;
+    let mut warnings = recover_journals(root, &connection, cancel, progress)?;
+    warnings.extend(recover_legacy_conversions(
+        root,
+        &connection,
+        cancel,
+        progress,
+    )?);
+    Ok(warnings)
+}
+
+#[cfg(test)]
+pub fn repair_interrupted_conversions(root: &Path) -> Vec<String> {
+    repair_interrupted_conversions_with_progress(root, &AtomicBool::new(false), &mut |_| {})
+        .unwrap_or_else(|error| vec![error])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn recovery_never_overwrites_existing_destination() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        fs::write(&source, b"source").expect("source");
+        fs::write(&destination, b"existing").expect("destination");
+        assert!(place(&source, &destination).is_err());
+        assert_eq!(fs::read(&source).expect("source"), b"source");
+        assert_eq!(fs::read(&destination).expect("destination"), b"existing");
+        assert!(copy_durable(&source, &destination).is_err());
+        assert_eq!(fs::read(&destination).expect("destination"), b"existing");
+    }
+
+    #[test]
+    fn finalize_collision_preserves_files_and_blocks_other_operations() {
+        let (root, id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let mut destination = None;
+        let mut encoder = fake_avif_encoder;
+        let result = convert_archive(
+            root.path(),
+            &id,
+            6,
+            &AtomicBool::new(false),
+            &mut encoder,
+            &mut |progress| {
+                if progress.phase == "finalize" {
+                    let staging = root
+                        .path()
+                        .join(format!("archives/.staging/{id}.convert.part"));
+                    let new_id = hash_file(&staging).expect("hash staged output");
+                    let path = root
+                        .path()
+                        .join(format!("archives/{}/sample.cb7", &new_id[..2]));
+                    fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+                    fs::write(&path, b"other data").expect("collision");
+                    destination = Some(path);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(destination.expect("collision path")).expect("collision"),
+            b"other data"
+        );
+        assert!(crate::repository::ensure_healthy(root.path()).is_err());
+        let connection = Connection::open(root.path().join(DATABASE)).expect("database");
+        assert!(row_exists(&connection, &id).expect("original remains"));
+        crate::repository::clear_health_block(root.path()).expect("clear test marker");
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_journal_and_blocks_updates() {
+        let (root, id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let original = root
+            .path()
+            .join(format!("archives/{}/sample.cbz", &id[..2]));
+        let thumbnail = root
+            .path()
+            .join(format!("thumbnails/{}/{id}.webp", &id[..2]));
+        let mut encoder = fake_avif_encoder;
+        let result = convert_archive(
+            root.path(),
+            &id,
+            6,
+            &AtomicBool::new(false),
+            &mut encoder,
+            &mut |progress| {
+                if progress.phase == "finalize" {
+                    fs::rename(&original, original.with_extension("saved")).expect("save original");
+                    fs::create_dir(&original).expect("prevent deletion");
+                }
+            },
+        )
+        .expect("conversion committed");
+        let ConvertOutcome::Converted {
+            archive_id,
+            warning,
+            ..
+        } = result
+        else {
+            panic!("expected conversion");
+        };
+        assert!(warning.expect("warning").contains("更新を停止"));
+        assert!(thumbnail.exists());
+        assert!(recovery_directory(root.path())
+            .join(format!("{archive_id}.json"))
+            .exists());
+        assert!(crate::repository::ensure_healthy(root.path()).is_err());
+        crate::repository::clear_health_block(root.path()).expect("clear test marker");
+    }
+
+    #[test]
+    fn mismatched_journal_preserves_data_and_remains_retryable() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(40, 40))]);
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let record = load_record(&connection, &old_id).expect("record");
+        let new_id = "a".repeat(64);
+        let journal = write_recovery_journal(
+            root.path(),
+            &RecoveryJournal {
+                version: 1,
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                record: record.clone(),
+                new_filename: "sample.cb7".to_string(),
+                new_archive_relative_path: format!("archives/aa/sample.cb7"),
+                new_thumbnail_relative_path: format!("thumbnails/aa/{new_id}.webp"),
+                new_size: 1,
+            },
+        )
+        .expect("journal");
+        fs::write(root.path().join(&record.relative_path), b"unknown contents").expect("alter");
+        for _ in 0..2 {
+            let warnings = repair_interrupted_conversions(root.path());
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("ハッシュ"));
+            assert!(journal.exists());
+            assert!(row_exists(&connection, &old_id).expect("row"));
+            assert_eq!(
+                fs::read(root.path().join(&record.relative_path)).expect("archive"),
+                b"unknown contents"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_finishes_current_journal_and_leaves_the_next_for_retry() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(40, 40))]);
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let record = load_record(&connection, &old_id).expect("record");
+        let mut paths = Vec::new();
+        for prefix in ["a", "b"] {
+            let new_id = prefix.repeat(64);
+            paths.push(
+                write_recovery_journal(
+                    root.path(),
+                    &RecoveryJournal {
+                        version: 1,
+                        old_id: old_id.clone(),
+                        new_id: new_id.clone(),
+                        record: record.clone(),
+                        new_filename: "sample.cb7".to_string(),
+                        new_archive_relative_path: format!("archives/{prefix}{prefix}/sample.cb7"),
+                        new_thumbnail_relative_path: format!(
+                            "thumbnails/{prefix}{prefix}/{new_id}.webp"
+                        ),
+                        new_size: 1,
+                    },
+                )
+                .expect("journal"),
+            );
+        }
+        let cancel = AtomicBool::new(false);
+        let result =
+            repair_interrupted_conversions_with_progress(root.path(), &cancel, &mut |progress| {
+                if progress.phase == "recover_journals" && progress.current_id.is_some() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            });
+        assert!(result.expect_err("cancelled").contains("中断"));
+        assert_eq!(paths.iter().filter(|path| path.exists()).count(), 1);
+        assert!(row_exists(&connection, &old_id).expect("old row"));
+        cancel.store(false, Ordering::SeqCst);
+        assert!(
+            repair_interrupted_conversions_with_progress(root.path(), &cancel, &mut |_| {})
+                .expect("retry")
+                .is_empty()
+        );
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn recovery_preflight_reads_all_journals_before_any_repair() {
+        use std::os::unix::fs::symlink;
+        let (root, old_id) = setup(&[("a.png", png_bytes(40, 40))]);
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let record = load_record(&connection, &old_id).expect("record");
+        let new_id = "a".repeat(64);
+        let journal = write_recovery_journal(
+            root.path(),
+            &RecoveryJournal {
+                version: 1,
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                record,
+                new_filename: "sample.cb7".to_string(),
+                new_archive_relative_path: "archives/aa/sample.cb7".to_string(),
+                new_thumbnail_relative_path: format!("thumbnails/aa/{new_id}.webp"),
+                new_size: 1,
+            },
+        )
+        .expect("journal");
+        symlink("bad.json", recovery_directory(root.path()).join("bad.json")).expect("loop");
+        assert!(preflight_recovery(root.path(), &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(journal.exists());
+        assert!(row_exists(&connection, &old_id).expect("row"));
+    }
 
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let mut image = image::RgbImage::new(width, height);
@@ -884,10 +2105,10 @@ mod tests {
         let root = tempfile::tempdir().expect("repository");
         std::fs::create_dir_all(root.path().join("database")).expect("db dir");
         crate::database::initialize(&root.path().join(DATABASE)).expect("init");
-        let id = "ab".repeat(32);
-        let archive_dir = root.path().join("archives/ab");
-        std::fs::create_dir_all(&archive_dir).expect("archive dir");
-        let file = File::create(archive_dir.join("sample.cbz")).expect("zip");
+        let temporary_archive_dir = root.path().join("archives/.setup");
+        std::fs::create_dir_all(&temporary_archive_dir).expect("temporary archive dir");
+        let temporary_archive = temporary_archive_dir.join("sample.cbz");
+        let file = File::create(&temporary_archive).expect("zip");
         let mut zip = zip::ZipWriter::new(file);
         for (name, bytes) in entries {
             zip.start_file(*name, zip::write::SimpleFileOptions::default())
@@ -895,10 +2116,15 @@ mod tests {
             zip.write_all(bytes).expect("write");
         }
         zip.finish().expect("finish");
+        let id = hash_file(&temporary_archive).expect("hash archive");
+        let archive_dir = root.path().join(format!("archives/{}", &id[..2]));
+        std::fs::create_dir_all(&archive_dir).expect("archive dir");
+        std::fs::rename(&temporary_archive, archive_dir.join("sample.cbz")).expect("move archive");
+        std::fs::remove_dir(temporary_archive_dir).expect("remove temporary archive dir");
         let size = std::fs::metadata(archive_dir.join("sample.cbz"))
             .expect("meta")
             .len();
-        let thumbnail_dir = root.path().join("thumbnails/ab");
+        let thumbnail_dir = root.path().join(format!("thumbnails/{}", &id[..2]));
         std::fs::create_dir_all(&thumbnail_dir).expect("thumb dir");
         std::fs::write(thumbnail_dir.join(format!("{id}.webp")), b"RIFFthumb").expect("thumb");
 
@@ -921,8 +2147,14 @@ mod tests {
             .execute(
                 "INSERT INTO archives (archive_id, original_filename, relative_path, format,
                     file_size, thumbnail_relative_path, is_favorite, imported_at, page_count)
-                 VALUES (?1, 'sample.cbz', 'archives/ab/sample.cbz', 'cbz', ?2, ?3, 1, '2026-01-01T00:00:00Z', ?4)",
-                params![id, size as i64, format!("thumbnails/ab/{id}.webp"), page_count],
+                 VALUES (?1, 'sample.cbz', ?2, 'cbz', ?3, ?4, 1, '2026-01-01T00:00:00Z', ?5)",
+                params![
+                    id,
+                    format!("archives/{}/sample.cbz", &id[..2]),
+                    size as i64,
+                    format!("thumbnails/{}/{id}.webp", &id[..2]),
+                    page_count
+                ],
             )
             .expect("insert");
         connection
@@ -1009,7 +2241,10 @@ mod tests {
             )
             .expect("old");
         assert_eq!(old_rows, 0);
-        assert!(!root.path().join("archives/ab/sample.cbz").exists());
+        assert!(!root
+            .path()
+            .join(format!("archives/{}/sample.cbz", &old_id[..2]))
+            .exists());
         assert!(root
             .path()
             .join(format!(
@@ -1020,7 +2255,7 @@ mod tests {
             .is_file());
         assert!(!root
             .path()
-            .join(format!("thumbnails/ab/{old_id}.webp"))
+            .join(format!("thumbnails/{}/{old_id}.webp", &old_id[..2]))
             .exists());
 
         let mut reader = sevenz_rust::SevenZReader::open(
@@ -1059,6 +2294,231 @@ mod tests {
     }
 
     #[test]
+    fn repairs_legacy_interruption_by_rolling_back_to_old_files() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let old_archive_relative = format!("archives/{}/sample.cbz", &old_id[..2]);
+        let old_thumbnail_relative = format!("thumbnails/{}/{old_id}.webp", &old_id[..2]);
+        let old_archive = fs::read(root.path().join(&old_archive_relative)).expect("old archive");
+        let cancel = AtomicBool::new(false);
+        let mut encode = fake_avif_encoder;
+        let outcome = convert_archive(root.path(), &old_id, 6, &cancel, &mut encode, &mut |_| {})
+            .expect("convert");
+        let ConvertOutcome::Converted {
+            archive_id,
+            relative_path,
+            ..
+        } = outcome
+        else {
+            panic!("expected conversion");
+        };
+        fs::remove_file(root.path().join(&relative_path)).expect("lose new archive");
+        fs::remove_file(
+            root.path()
+                .join(format!("thumbnails/{}/{archive_id}.webp", &archive_id[..2])),
+        )
+        .expect("lose new thumbnail");
+        fs::create_dir_all(root.path().join(&old_archive_relative).parent().unwrap())
+            .expect("old archive directory");
+        fs::write(root.path().join(&old_archive_relative), old_archive)
+            .expect("restore old archive");
+
+        assert!(repair_interrupted_conversions(root.path()).is_empty());
+        assert!(crate::maintenance::verify(root.path())
+            .expect("verify")
+            .warnings
+            .is_empty());
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let restored: (String, String, String, Option<String>) = connection
+            .query_row(
+                "SELECT original_filename, relative_path, format, converted_from
+                 FROM archives WHERE archive_id = ?1",
+                [&old_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("restored row");
+        assert_eq!(
+            restored,
+            (
+                "sample.cbz".to_string(),
+                old_archive_relative,
+                "cbz".to_string(),
+                None
+            )
+        );
+        let tag_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM archive_tags WHERE archive_id = ?1",
+                [&old_id],
+                |row| row.get(0),
+            )
+            .expect("tags");
+        assert_eq!(tag_count, 1);
+        assert!(root.path().join(old_thumbnail_relative).is_file());
+    }
+
+    #[test]
+    fn restores_missing_converted_thumbnail_from_old_copy() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let old_thumbnail_relative = format!("thumbnails/{}/{old_id}.webp", &old_id[..2]);
+        let old_thumbnail =
+            fs::read(root.path().join(&old_thumbnail_relative)).expect("old thumbnail");
+        let cancel = AtomicBool::new(false);
+        let mut encode = fake_avif_encoder;
+        let outcome = convert_archive(root.path(), &old_id, 6, &cancel, &mut encode, &mut |_| {})
+            .expect("convert");
+        let ConvertOutcome::Converted { archive_id, .. } = outcome else {
+            panic!("expected conversion");
+        };
+        let new_thumbnail_relative = format!("thumbnails/{}/{archive_id}.webp", &archive_id[..2]);
+        fs::remove_file(root.path().join(&new_thumbnail_relative)).expect("remove new thumbnail");
+        fs::create_dir_all(root.path().join(&old_thumbnail_relative).parent().unwrap())
+            .expect("old thumbnail directory");
+        fs::write(root.path().join(&old_thumbnail_relative), old_thumbnail)
+            .expect("restore old thumbnail");
+
+        assert!(repair_interrupted_conversions(root.path()).is_empty());
+        assert!(root.path().join(new_thumbnail_relative).is_file());
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        assert!(row_exists(&connection, &archive_id).expect("new row"));
+        assert!(!row_exists(&connection, &old_id).expect("old row"));
+    }
+
+    #[test]
+    fn finds_hashed_7z_when_recorded_archive_path_contains_a_thumbnail() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let old_thumbnail_relative = format!("thumbnails/{}/{old_id}.webp", &old_id[..2]);
+        let old_thumbnail =
+            fs::read(root.path().join(&old_thumbnail_relative)).expect("old thumbnail");
+        let cancel = AtomicBool::new(false);
+        let mut encode = fake_avif_encoder;
+        let outcome = convert_archive(root.path(), &old_id, 6, &cancel, &mut encode, &mut |_| {})
+            .expect("convert");
+        let ConvertOutcome::Converted {
+            archive_id,
+            relative_path,
+            ..
+        } = outcome
+        else {
+            panic!("expected conversion");
+        };
+        let recorded_path = root.path().join(&relative_path);
+        let valid_archive = fs::read(&recorded_path).expect("valid archive");
+        fs::write(&recorded_path, b"RIFFbad-thumbnail").expect("corrupt recorded path");
+        let alternate_relative = format!("archives/{}/recovered.7z", &archive_id[..2]);
+        fs::write(root.path().join(&alternate_relative), valid_archive)
+            .expect("write alternate archive");
+        fs::remove_file(
+            root.path()
+                .join(format!("thumbnails/{}/{archive_id}.webp", &archive_id[..2])),
+        )
+        .expect("remove converted thumbnail");
+        fs::create_dir_all(root.path().join(&old_thumbnail_relative).parent().unwrap())
+            .expect("old thumbnail directory");
+        fs::write(root.path().join(&old_thumbnail_relative), old_thumbnail)
+            .expect("restore old thumbnail");
+
+        assert!(repair_interrupted_conversions(root.path()).is_empty());
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let repaired_relative: String = connection
+            .query_row(
+                "SELECT relative_path FROM archives WHERE archive_id = ?1",
+                [&archive_id],
+                |row| row.get(0),
+            )
+            .expect("repaired relative path");
+        assert_eq!(repaired_relative, alternate_relative);
+        assert!(root
+            .path()
+            .join(format!("thumbnails/{}/{archive_id}.webp", &archive_id[..2]))
+            .is_file());
+    }
+
+    #[test]
+    fn journal_repairs_committed_conversion_with_missing_new_files() {
+        let (root, old_id) = setup(&[("a.png", png_bytes(100, 100))]);
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let old_record = load_record(&connection, &old_id).expect("old record");
+        let old_archive =
+            fs::read(root.path().join(&old_record.relative_path)).expect("old archive");
+        let old_thumbnail_path = old_record.thumbnail_relative_path.as_deref().unwrap();
+        let old_thumbnail = fs::read(root.path().join(old_thumbnail_path)).expect("old thumbnail");
+        drop(connection);
+
+        let cancel = AtomicBool::new(false);
+        let mut encode = fake_avif_encoder;
+        let outcome = convert_archive(root.path(), &old_id, 6, &cancel, &mut encode, &mut |_| {})
+            .expect("convert");
+        let ConvertOutcome::Converted {
+            archive_id,
+            relative_path,
+            new_size,
+            ..
+        } = outcome
+        else {
+            panic!("expected conversion");
+        };
+        let thumbnail_relative = format!("thumbnails/{}/{archive_id}.webp", &archive_id[..2]);
+        write_recovery_journal(
+            root.path(),
+            &RecoveryJournal {
+                version: 1,
+                old_id: old_id.clone(),
+                new_id: archive_id.clone(),
+                record: old_record.clone(),
+                new_filename: "sample.cb7".to_string(),
+                new_archive_relative_path: relative_path.clone(),
+                new_thumbnail_relative_path: thumbnail_relative.clone(),
+                new_size,
+            },
+        )
+        .expect("journal");
+        fs::remove_file(root.path().join(&relative_path)).expect("lose new archive");
+        fs::create_dir(root.path().join(&relative_path)).expect("make undeletable new path");
+        fs::remove_file(root.path().join(&thumbnail_relative)).expect("lose new thumbnail");
+        fs::create_dir_all(
+            root.path()
+                .join(&old_record.relative_path)
+                .parent()
+                .unwrap(),
+        )
+        .expect("old archive directory");
+        fs::write(root.path().join(&old_record.relative_path), old_archive)
+            .expect("restore old archive");
+        fs::create_dir_all(root.path().join(old_thumbnail_path).parent().unwrap())
+            .expect("old thumbnail directory");
+        fs::write(root.path().join(old_thumbnail_path), old_thumbnail).expect("restore thumbnail");
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        connection.execute(
+            "UPDATE archives SET is_favorite = 1, read_count = 7, revision = 3 WHERE archive_id = ?1",
+            [&archive_id],
+        ).expect("update converted record");
+        drop(connection);
+
+        let warnings = repair_interrupted_conversions(root.path());
+        assert!(warnings.is_empty());
+        assert!(root.path().join(&relative_path).is_dir());
+        assert!(row_exists(
+            &Connection::open(root.path().join(DATABASE)).expect("open"),
+            &old_id
+        )
+        .expect("row"));
+        assert!(!row_exists(
+            &Connection::open(root.path().join(DATABASE)).expect("open"),
+            &archive_id
+        )
+        .expect("row"));
+        let connection = Connection::open(root.path().join(DATABASE)).expect("open");
+        let state: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT is_favorite, read_count, revision FROM archives WHERE archive_id = ?1",
+                [&old_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("restored state");
+        assert_eq!(state, (1, 7, 3));
+    }
+
+    #[test]
     fn cancellation_keeps_the_original() {
         let (root, id) = setup(&[("a.png", png_bytes(100, 100))]);
         let cancel = AtomicBool::new(true);
@@ -1066,7 +2526,10 @@ mod tests {
         let outcome = convert_archive(root.path(), &id, 6, &cancel, &mut encode, &mut |_| {})
             .expect("convert");
         assert_eq!(outcome, ConvertOutcome::Cancelled);
-        assert!(root.path().join("archives/ab/sample.cbz").is_file());
+        assert!(root
+            .path()
+            .join(format!("archives/{}/sample.cbz", &id[..2]))
+            .is_file());
         assert!(!root
             .path()
             .join(format!("archives/.staging/{id}.convert.part"))
@@ -1082,7 +2545,10 @@ mod tests {
             .expect_err("encoder errors must abort the conversion");
 
         assert!(error.contains("sidecar failed"));
-        assert!(root.path().join("archives/ab/sample.cbz").is_file());
+        assert!(root
+            .path()
+            .join(format!("archives/{}/sample.cbz", &id[..2]))
+            .is_file());
         assert_eq!(
             fs::read_dir(root.path().join("archives/.staging"))
                 .expect("staging directory")

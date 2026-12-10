@@ -5,7 +5,7 @@ import {
   requestPermission,
   sendNotification,
 } from "@tauri-apps/plugin-notification";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
@@ -48,6 +48,21 @@ type RepositoryStatus = {
   schemaVersion: number;
   archiveCount: number;
   warnings: string[];
+};
+
+type RepositoryOpenProgress = {
+  phase:
+    | "opening"
+    | "diagnosing_recovery"
+    | "diagnose_journals"
+    | "diagnose_legacy"
+    | "recover_journals"
+    | "recover_legacy"
+    | "verifying"
+    | "complete";
+  done: number;
+  total: number;
+  currentId: string | null;
 };
 
 type ImportOutcome =
@@ -109,6 +124,25 @@ function packageImageKey(path: string) {
   return `${path.slice(0, separator)}/${dot < 0 ? filename : filename.slice(0, dot)}`;
 }
 
+function repositoryProgressLabel(progress: RepositoryOpenProgress) {
+  switch (progress.phase) {
+    case "diagnosing_recovery":
+    case "diagnose_journals":
+    case "diagnose_legacy":
+      return "回復候補を読み取り専用で診断しています";
+    case "recover_journals":
+      return "中断した変換の回復情報を処理しています";
+    case "recover_legacy":
+      return "変換中断の痕跡とファイルを確認しています";
+    case "verifying":
+      return "アーカイブとサムネイルの整合性を確認しています";
+    case "complete":
+      return "リポジトリを開きました";
+    default:
+      return "リポジトリを開いています";
+  }
+}
+
 async function notify(title: string, body: string) {
   if (!("__TAURI_INTERNALS__" in window)) {
     return;
@@ -148,8 +182,11 @@ async function notifyImportResult(
 
 function App() {
   const [repository, setRepository] = useState<RepositoryStatus | null>(null);
+  const [repositoryProgress, setRepositoryProgress] =
+    useState<RepositoryOpenProgress | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSelecting, setIsSelecting] = useState(false);
+  const [isCancellingRepository, setIsCancellingRepository] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
@@ -234,8 +271,16 @@ function App() {
 
   useEffect(() => {
     let isMounted = true;
+    const channel = new Channel<RepositoryOpenProgress>();
+    channel.onmessage = (progress) => {
+      if (isMounted) {
+        setRepositoryProgress(progress);
+      }
+    };
 
-    invoke<RepositoryStatus | null>("get_repository_status")
+    invoke<RepositoryStatus | null>("get_repository_status", {
+      onProgress: channel,
+    })
       .then((status) => {
         if (isMounted) {
           setRepository(status);
@@ -252,6 +297,8 @@ function App() {
       .finally(() => {
         if (isMounted) {
           setIsLoading(false);
+          setRepositoryProgress(null);
+          setIsCancellingRepository(false);
         }
       });
 
@@ -276,12 +323,19 @@ function App() {
 
       const status = await invoke<RepositoryStatus>("open_repository", {
         path: selected,
+        onProgress: (() => {
+          const channel = new Channel<RepositoryOpenProgress>();
+          channel.onmessage = setRepositoryProgress;
+          return channel;
+        })(),
       });
       setRepository(status);
     } catch (reason) {
       setError(`リポジトリを開けませんでした: ${String(reason)}`);
     } finally {
       setIsSelecting(false);
+      setRepositoryProgress(null);
+      setIsCancellingRepository(false);
     }
   }
 
@@ -292,7 +346,14 @@ function App() {
     setIsRegenerating(true);
     try {
       const summary = await regenerateMissingThumbnails();
-      const status = await invoke<RepositoryStatus | null>("get_repository_status");
+      const channel = new Channel<RepositoryOpenProgress>();
+      channel.onmessage = setRepositoryProgress;
+      const status = await invoke<RepositoryStatus | null>("get_repository_status", {
+        onProgress: channel,
+      }).catch((reason: unknown) => {
+        setRepository(null);
+        throw reason;
+      });
       setRepository(status);
       setVersion((current) => current + 1);
       void notify(
@@ -310,6 +371,18 @@ function App() {
       setError(`サムネイルを再作成できませんでした: ${String(reason)}`);
     } finally {
       setIsRegenerating(false);
+      setRepositoryProgress(null);
+      setIsCancellingRepository(false);
+    }
+  }
+
+  async function cancelRepositoryOpen() {
+    setIsCancellingRepository(true);
+    try {
+      await invoke("cancel_repository_open");
+    } catch (reason) {
+      setIsCancellingRepository(false);
+      setError(`中断を要求できませんでした: ${String(reason)}`);
     }
   }
 
@@ -746,6 +819,74 @@ function App() {
 
   return (
     <div className="relative flex h-screen overflow-hidden bg-canvas text-slate-100">
+      {repositoryProgress && (
+        <div
+          aria-live="polite"
+          aria-modal="true"
+          className="absolute inset-0 z-[60] grid place-items-center bg-slate-950/75 px-6 backdrop-blur-sm"
+          role="dialog"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-slate-900 p-6 shadow-2xl">
+            <div className="mb-4 flex items-center gap-3">
+              <span
+                aria-hidden="true"
+                className="size-5 animate-spin rounded-full border-2 border-violet-300/30 border-t-violet-300"
+              />
+              <h2 className="text-base font-semibold text-white">
+                リポジトリを確認しています
+              </h2>
+            </div>
+            <p className="text-sm text-slate-300">
+              {repositoryProgressLabel(repositoryProgress)}
+            </p>
+            {repositoryProgress.total > 0 && (
+              <>
+                <div
+                  aria-label={`${repositoryProgressLabel(repositoryProgress)} ${
+                    repositoryProgress.done
+                  } / ${repositoryProgress.total}`}
+                  aria-valuemax={repositoryProgress.total}
+                  aria-valuemin={0}
+                  aria-valuenow={repositoryProgress.done}
+                  className="mt-4 h-2 overflow-hidden rounded-full bg-white/10"
+                  role="progressbar"
+                >
+                  <div
+                    className="h-full rounded-full bg-violet-400 transition-[width] duration-200"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        (repositoryProgress.done /
+                          repositoryProgress.total) *
+                          100,
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <p className="mt-2 text-right text-xs tabular-nums text-slate-400">
+                  {repositoryProgress.done} / {repositoryProgress.total}
+                </p>
+              </>
+            )}
+            {repositoryProgress.currentId && (
+              <p className="mt-3 truncate font-mono text-xs text-slate-500">
+                ID: {repositoryProgress.currentId.slice(0, 12)}…
+              </p>
+            )}
+            <p className="mt-4 text-xs leading-5 text-slate-500">
+              自動修復中は、アーカイブやデータベースへ操作しないでください。
+            </p>
+            <button
+              className="mt-4 rounded-md border border-white/20 px-3 py-2 text-sm text-slate-200 disabled:opacity-50"
+              disabled={isCancellingRepository || repositoryProgress.phase === "complete"}
+              onClick={cancelRepositoryOpen}
+              type="button"
+            >
+              {isCancellingRepository ? "現在の処理が終わり次第、中断します…" : "中断"}
+            </button>
+          </div>
+        </div>
+      )}
       {isDragging && (
         <div
           aria-live="polite"

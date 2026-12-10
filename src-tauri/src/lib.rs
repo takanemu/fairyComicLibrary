@@ -24,6 +24,8 @@ use tokio::sync::Mutex as AsyncMutex;
 pub struct AppState {
     repository_path: Mutex<Option<std::path::PathBuf>>,
     import_lock: AsyncMutex<()>,
+    repository_open_lock: AsyncMutex<()>,
+    repository_cancel: Arc<AtomicBool>,
     convert_cancel: Arc<AtomicBool>,
     sync_generation: Arc<AtomicU64>,
     sync_repository: Mutex<Option<std::path::PathBuf>>,
@@ -38,6 +40,8 @@ pub fn run() {
         .manage(AppState {
             repository_path: Mutex::new(None),
             import_lock: AsyncMutex::new(()),
+            repository_open_lock: AsyncMutex::new(()),
+            repository_cancel: Arc::new(AtomicBool::new(false)),
             convert_cancel: Arc::new(AtomicBool::new(false)),
             sync_generation: Arc::new(AtomicU64::new(0)),
             sync_repository: Mutex::new(None),
@@ -57,6 +61,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_repository_status,
             commands::open_repository,
+            commands::cancel_repository_open,
             commands::import_archive,
             commands::list_archives,
             commands::list_archive_page,

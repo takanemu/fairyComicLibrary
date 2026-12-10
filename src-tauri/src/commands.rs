@@ -4,11 +4,48 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
-pub fn get_repository_status(
+pub async fn get_repository_status(
     app: AppHandle,
     state: State<'_, AppState>,
+    on_progress: tauri::ipc::Channel<repository::RepositoryOpenProgress>,
 ) -> Result<Option<repository::RepositoryStatus>, String> {
-    let saved_status = repository::load_saved_repository(&app)?;
+    let _open_guard = state.repository_open_lock.lock().await;
+    state
+        .repository_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let cancel = state.repository_cancel.clone();
+    let progress_app = app.clone();
+    let current_path = state
+        .repository_path
+        .lock()
+        .map_err(|_| {
+            "リポジトリ状態を読み取れませんでした。アプリを再起動してください。".to_string()
+        })?
+        .clone();
+    let saved_progress = on_progress.clone();
+    let saved_status = tokio::task::spawn_blocking(
+        move || -> Result<Option<repository::RepositoryStatus>, String> {
+            repository::load_saved_repository_with_progress(
+                &progress_app,
+                &cancel,
+                &mut |progress| {
+                    let _ = saved_progress.send(progress);
+                },
+            )
+        },
+    )
+    .await
+    .map_err(|error| format!("リポジトリの確認に失敗しました: {error}"))
+    .and_then(|result| result);
+    let saved_status = match saved_status {
+        Ok(status) => status,
+        Err(error) => {
+            *state.repository_path.lock().map_err(|_| {
+                "リポジトリ状態を更新できませんでした。アプリを再起動してください。".to_string()
+            })? = None;
+            return Err(error);
+        }
+    };
     if let Some(status) = saved_status {
         *state.repository_path.lock().map_err(|_| {
             "リポジトリ状態を更新できませんでした。アプリを再起動してください。".to_string()
@@ -17,15 +54,30 @@ pub fn get_repository_status(
         return Ok(Some(status));
     }
 
-    let path = state.repository_path.lock().map_err(|_| {
-        "リポジトリ状態を読み取れませんでした。アプリを再起動してください。".to_string()
-    })?;
-    let status = match path.as_ref() {
-        Some(path) => LibraryService::new(path.clone())
-            .repository_status()
-            .map(Some),
-        None => Ok(None),
-    }?;
+    let status = match current_path {
+        Some(path) => {
+            let cancel = state.repository_cancel.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                repository::open_with_progress(&path, &cancel, &mut |progress| {
+                    let _ = on_progress.send(progress);
+                })
+            })
+            .await
+            .map_err(|error| format!("リポジトリの確認に失敗しました: {error}"))
+            .and_then(|result| result);
+            match result {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    *state.repository_path.lock().map_err(|_| {
+                        "リポジトリ状態を更新できませんでした。アプリを再起動してください。"
+                            .to_string()
+                    })? = None;
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
+    };
     if let Some(status) = &status {
         start_change_listener(&app, &state, &status.path)?;
     }
@@ -33,18 +85,38 @@ pub fn get_repository_status(
 }
 
 #[tauri::command]
-pub fn open_repository(
+pub async fn open_repository(
     path: String,
     app: AppHandle,
     state: State<'_, AppState>,
+    on_progress: tauri::ipc::Channel<repository::RepositoryOpenProgress>,
 ) -> Result<repository::RepositoryStatus, String> {
-    let (_, status) = LibraryService::open(&PathBuf::from(path))?;
+    let _open_guard = state.repository_open_lock.lock().await;
+    state
+        .repository_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let cancel = state.repository_cancel.clone();
+    let path = PathBuf::from(path);
+    let status = tokio::task::spawn_blocking(move || {
+        repository::open_with_progress(&path, &cancel, &mut |progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await
+    .map_err(|error| format!("リポジトリを開く処理に失敗しました: {error}"))??;
     repository::save_selected_repository(&app, PathBuf::from(&status.path).as_path())?;
     *state.repository_path.lock().map_err(|_| {
         "リポジトリ状態を更新できませんでした。アプリを再起動してください。".to_string()
     })? = Some(PathBuf::from(&status.path));
     start_change_listener(&app, &state, &status.path)?;
     Ok(status)
+}
+
+#[tauri::command]
+pub fn cancel_repository_open(state: State<'_, AppState>) {
+    state
+        .repository_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn start_change_listener(
@@ -95,12 +167,19 @@ pub async fn import_archive(
 
     let _import_guard = state.import_lock.lock().await;
     let thumbnail_path = thumbnail_path.map(PathBuf::from);
-    LibraryService::new(repository_path)
+    LibraryService::exclusive(repository_path)?
         .import_archive(&PathBuf::from(path), thumbnail_path.as_deref())
         .await
 }
 
 fn current_service(state: &State<'_, AppState>) -> Result<LibraryService, String> {
+    repository_service(state, false)
+}
+
+fn repository_service(
+    state: &State<'_, AppState>,
+    exclusive: bool,
+) -> Result<LibraryService, String> {
     let root = state
         .repository_path
         .lock()
@@ -109,7 +188,11 @@ fn current_service(state: &State<'_, AppState>) -> Result<LibraryService, String
         })?
         .clone()
         .ok_or_else(|| "先にアプリ管理リポジトリを選択してください。".to_string())?;
-    Ok(LibraryService::new(root))
+    if exclusive {
+        LibraryService::exclusive(root)
+    } else {
+        LibraryService::locked(root)
+    }
 }
 
 #[tauri::command(async)]
@@ -267,9 +350,9 @@ pub async fn backup_repository(
     destination: String,
     state: State<'_, AppState>,
 ) -> Result<crate::maintenance::BackupSummary, String> {
-    let service = current_service(&state)?;
     // インポートと同時に走らせると、ファイルとDBの対応が崩れた状態でコピーしかねない。
     let _import_guard = state.import_lock.lock().await;
+    let service = repository_service(&state, true)?;
     tokio::task::spawn_blocking(move || service.backup_repository(&PathBuf::from(destination)))
         .await
         .map_err(|error| format!("バックアップ処理に失敗しました: {error}"))?
@@ -295,9 +378,9 @@ async fn with_exclusive_repository<T: Send + 'static>(
     state: &State<'_, AppState>,
     work: impl FnOnce(LibraryService) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let service = current_service(state)?;
     // インポート・バックアップと同時にサムネイルを差し替えないよう直列化する。
     let _guard = state.import_lock.lock().await;
+    let service = repository_service(state, true)?;
     tokio::task::spawn_blocking(move || work(service))
         .await
         .map_err(|error| format!("処理に失敗しました: {error}"))?

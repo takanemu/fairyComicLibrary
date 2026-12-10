@@ -155,6 +155,13 @@ fn parse<T: for<'de> Deserialize<'de>>(value: Value, tool: &str) -> Result<T, St
 }
 
 fn call_tool(service: &LibraryService, name: &str, arguments: Value) -> Result<Value, String> {
+    let _guard = if name == "get_repository_status" {
+        None
+    } else {
+        let guard = crate::repository::lock_repository(service.repository_root(), false)?;
+        crate::repository::ensure_healthy(service.repository_root())?;
+        Some(guard)
+    };
     match name {
         "get_repository_status" => service.repository_status().map(|status| json!(status)),
         "list_archives" => {
