@@ -78,7 +78,22 @@ type ImportOutcome =
       status: "duplicate";
       archiveId: string;
       relativePath: string;
-    };
+    }
+  | { status: "cancelled" };
+
+type ImportProgress = {
+  phase: "waiting" | "analyze" | "hash" | "thumbnail" | "copy" | "finalize";
+  cancellable: boolean;
+};
+
+const importPhaseLabels: Record<ImportProgress["phase"], string> = {
+  waiting: "他の処理を待っています",
+  analyze: "アーカイブを確認しています",
+  hash: "ハッシュを計算しています",
+  thumbnail: "表紙を作成しています",
+  copy: "アーカイブを保存しています",
+  finalize: "登録を確定しています",
+};
 
 type ChangeRecord = {
   revision: number;
@@ -165,17 +180,18 @@ async function notifyImportResult(
   duplicate: number,
   failed: number,
   firstFailure: string | null,
+  cancelled: boolean,
 ) {
   const parts = [
     imported > 0 ? `${imported}件を登録` : null,
     duplicate > 0 ? `${duplicate}件は重複` : null,
     failed > 0 ? `${failed}件は失敗` : null,
   ].filter((part) => part !== null);
-  if (parts.length === 0) {
+  if (parts.length === 0 && !cancelled) {
     return;
   }
   await notify(
-    failed > 0 ? "インポートが一部失敗しました" : "インポートが完了しました",
+    cancelled ? "インポートを中断しました" : failed > 0 ? "インポートが一部失敗しました" : "インポートが完了しました",
     [parts.join("、"), firstFailure].filter(Boolean).join("\n"),
   );
 }
@@ -188,6 +204,9 @@ function App() {
   const [isSelecting, setIsSelecting] = useState(false);
   const [isCancellingRepository, setIsCancellingRepository] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [importItem, setImportItem] = useState<{ name: string; index: number; total: number } | null>(null);
+  const [isCancellingImport, setIsCancellingImport] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -219,6 +238,8 @@ function App() {
   const [version, setVersion] = useState(0);
   const [isConverting, setIsConverting] = useState(false);
   const importingRef = useRef(false);
+  const importCancelRequestedRef = useRef(false);
+  const closeAfterImportRef = useRef(false);
   const convertingRef = useRef(false);
   const closeAfterConvertRef = useRef(false);
   const canImportRef = useRef(false);
@@ -421,6 +442,19 @@ function App() {
     }
   }, []);
 
+  const cancelImport = useCallback(async () => {
+    if (importCancelRequestedRef.current) return;
+    importCancelRequestedRef.current = true;
+    setIsCancellingImport(true);
+    try {
+      await invoke("cancel_import");
+    } catch (reason) {
+      importCancelRequestedRef.current = false;
+      setIsCancellingImport(false);
+      throw reason;
+    }
+  }, []);
+
   const handleConvertComplete = useCallback((filename: string, result: ConvertResult) => {
     if (result.status === "converted") {
       void notify(
@@ -434,7 +468,6 @@ function App() {
     }
   }, []);
 
-  // 変換中にウィンドウを閉じる場合は、確認のうえ中断し、元のアーカイブを保ったまま終了する。
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) {
       return;
@@ -443,6 +476,29 @@ function App() {
     let isMounted = true;
     getCurrentWindow()
       .onCloseRequested(async (event) => {
+        if (importingRef.current) {
+          event.preventDefault();
+          const confirmed = await ask(
+            "インポートを中断して終了しますか？確定済みの作品は残り、確定中の場合は完了を待ちます。",
+            { title: "インポート中です", kind: "warning" },
+          );
+          if (confirmed) {
+            if (!importingRef.current) {
+              await getCurrentWindow().destroy().catch((reason) => {
+                setError(`ウィンドウを閉じられませんでした: ${String(reason)}`);
+              });
+              return;
+            }
+            closeAfterImportRef.current = true;
+            try {
+              await cancelImport();
+            } catch (reason) {
+              closeAfterImportRef.current = false;
+              setError(`インポートの中断を要求できませんでした: ${String(reason)}`);
+            }
+          }
+          return;
+        }
         if (!convertingRef.current) {
           return;
         }
@@ -468,7 +524,7 @@ function App() {
       isMounted = false;
       unlisten?.();
     };
-  }, []);
+  }, [cancelImport]);
 
   const bumpVersion = useCallback(() => setVersion((current) => current + 1), []);
   const changeRevisionRef = useRef<number | null>(null);
@@ -482,9 +538,12 @@ function App() {
     }
     setMcpChanges([]);
     let active = true;
+    let refreshing = false;
     let unlisten: (() => void) | undefined;
     let notificationTimer: number | undefined;
     const refreshRevision = async () => {
+      if (refreshing) return;
+      refreshing = true;
       try {
         const revision = await invoke<number>("get_change_revision");
         if (!active) return;
@@ -504,6 +563,8 @@ function App() {
         if (active) {
           setError(`変更履歴を確認できませんでした: ${String(reason)}`);
         }
+      } finally {
+        refreshing = false;
       }
     };
     void refreshRevision();
@@ -661,13 +722,19 @@ function App() {
       return;
     }
     importingRef.current = true;
+    importCancelRequestedRef.current = false;
+    setIsCancellingImport(false);
+    setImportProgress(null);
+    setImportItem(null);
     setError(null);
     setIsImporting(true);
 
     try {
+      await invoke("begin_import_batch");
       let importedCount = 0;
       let duplicateCount = 0;
       let failedCount = 0;
+      let cancelled = false;
       let firstFailure: string | null = null;
       const candidates = new Map<string, string[]>();
       const videosByKey = new Map<string, number>();
@@ -694,14 +761,23 @@ function App() {
         }
       }
 
-      for (const path of paths) {
-        if (matchedImages.has(path)) continue;
+      const archivePaths = paths.filter((path) => !matchedImages.has(path));
+      for (const [index, path] of archivePaths.entries()) {
+        if (importCancelRequestedRef.current) break;
+        setImportItem({ name: path.split("/").pop() ?? path, index: index + 1, total: archivePaths.length });
+        setImportProgress({ phase: "waiting", cancellable: true });
         try {
+          const onProgress = new Channel<ImportProgress>();
+          onProgress.onmessage = (progress) => setImportProgress(progress);
           const outcome = await invoke<ImportOutcome>("import_archive", {
             path,
             thumbnailPath: packageImageByVideo.get(path) ?? null,
+            onProgress,
           });
-          if (outcome.status === "duplicate") {
+          if (outcome.status === "cancelled") {
+            cancelled = true;
+            break;
+          } else if (outcome.status === "duplicate") {
             duplicateCount += 1;
           } else {
             importedCount += 1;
@@ -709,10 +785,20 @@ function App() {
         } catch (reason) {
           failedCount += 1;
           firstFailure ??= `${path.split("/").pop()}: ${String(reason)}`;
+          if (importCancelRequestedRef.current) {
+            closeAfterImportRef.current = false;
+            setError(`インポートの中断処理に失敗しました: ${String(reason)}`);
+          }
         }
       }
 
-      void notifyImportResult(importedCount, duplicateCount, failedCount, firstFailure);
+      void notifyImportResult(
+        importedCount,
+        duplicateCount,
+        failedCount,
+        firstFailure,
+        cancelled || importCancelRequestedRef.current,
+      );
       if (importedCount > 0) {
         setRepository((current) =>
           current
@@ -721,9 +807,20 @@ function App() {
         );
         setVersion((current) => current + 1);
       }
+    } catch (reason) {
+      setError(`インポートを開始できませんでした: ${String(reason)}`);
     } finally {
       importingRef.current = false;
       setIsImporting(false);
+      setImportProgress(null);
+      setImportItem(null);
+      setIsCancellingImport(false);
+      if (closeAfterImportRef.current) {
+        closeAfterImportRef.current = false;
+        void getCurrentWindow().destroy().catch((reason) => {
+          setError(`ウィンドウを閉じられませんでした: ${String(reason)}`);
+        });
+      }
     }
   }, []);
 
@@ -1276,6 +1373,7 @@ function App() {
             {repository ? (
               <LibraryView
                 highlightedArchiveIds={highlightedArchiveIds}
+                importBusy={isImporting}
                 isFiltered={isFiltered}
                 onConvertComplete={handleConvertComplete}
                 onConvertingChange={handleConvertingChange}
@@ -1317,6 +1415,26 @@ function App() {
           </div>
         </section>
       </main>
+      {isImporting && (
+        <div className="fixed bottom-24 right-6 z-[80] w-72 rounded-xl border border-white/10 bg-[#15171d] p-4 shadow-xl" role="status">
+          <p className="text-xs font-medium text-slate-100">
+            {isCancellingImport ? "インポートを中断しています…" : importPhaseLabels[importProgress?.phase ?? "waiting"]}
+          </p>
+          {importItem && (
+            <p className="mt-2 truncate text-xs text-slate-400" title={importItem.name}>
+              {importItem.index} / {importItem.total}: {importItem.name}
+            </p>
+          )}
+          <button
+            className="mt-3 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-200 disabled:opacity-40"
+            disabled={isCancellingImport || importProgress?.cancellable === false}
+            onClick={() => void cancelImport().catch((reason) => setError(`インポートの中断を要求できませんでした: ${String(reason)}`))}
+            type="button"
+          >
+            中断
+          </button>
+        </div>
+      )}
       {repository && (
         <button
           aria-label={isImporting ? "インポート中" : "アーカイブをインポート"}

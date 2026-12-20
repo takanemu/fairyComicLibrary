@@ -25,6 +25,7 @@ type Props = {
   query: ArchiveQuery;
   version: number;
   isFiltered: boolean;
+  importBusy: boolean;
   onMutated: () => void;
   activeTagIds: number[];
   onToggleTagFilter: (tagId: number) => void;
@@ -39,6 +40,7 @@ export function LibraryView({
   query,
   version,
   isFiltered,
+  importBusy,
   onMutated,
   activeTagIds,
   onToggleTagFilter,
@@ -383,6 +385,7 @@ export function LibraryView({
   };
 
   const startConversion = () => {
+    if (importBusy) return;
     setConvertingQueue(selected.filter((archive) => isConvertible(archive.format)));
   };
 
@@ -470,6 +473,7 @@ export function LibraryView({
             )
           }
           onClose={() => setSelectedIds([])}
+          importBusy={importBusy}
           onConvert={() => startConversion()}
           onUnmanage={() => void unmanageSelection()}
           unmanageBusy={bulkBusy}
@@ -505,6 +509,7 @@ export function LibraryView({
         <SelectionDetail
           archives={selected}
           busy={bulkBusy}
+          importBusy={importBusy}
           onAddTag={addTagToSelection}
           onClose={() => setSelectedIds([])}
           onConvert={startConversion}

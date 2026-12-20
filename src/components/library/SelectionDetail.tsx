@@ -9,6 +9,7 @@ import {
 type Props = {
   archives: ArchiveSummary[];
   busy: boolean;
+  importBusy: boolean;
   onClose: () => void;
   onFavorite: () => void;
   onAddTag: (category: TagCategory, name: string) => Promise<boolean>;
@@ -20,6 +21,7 @@ type Props = {
 export function SelectionDetail({
   archives,
   busy,
+  importBusy,
   onClose,
   onFavorite,
   onAddTag,
@@ -124,7 +126,7 @@ export function SelectionDetail({
 
         <button
           className="mt-2 rounded-lg border border-white/[0.08] px-3 py-2 text-xs font-medium text-white transition hover:bg-white/[0.05] disabled:opacity-50"
-          disabled={busy || convertibleCount === 0}
+          disabled={busy || importBusy || convertibleCount === 0}
           onClick={onConvert}
           title="変換可能なZIP/CBZを順番に変換します"
           type="button"

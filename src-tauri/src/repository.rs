@@ -6,6 +6,7 @@ use std::{
     os::unix::{
         fs::PermissionsExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -80,6 +81,27 @@ pub(crate) fn lock_repository(root: &Path, exclusive: bool) -> Result<File, Stri
         "リポジトリは別の処理で使用中かロックできません。処理が終わってから再試行してください: {error}"
     ))?;
     Ok(directory)
+}
+
+pub(crate) fn lock_repository_for_import(root: &Path, cancel: &AtomicBool) -> Result<File, String> {
+    let directory = File::open(root)
+        .map_err(|error| format!("リポジトリのロックを取得できませんでした: {error}"))?;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(crate::importing::CANCELLED.to_string());
+        }
+        let result = unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(directory);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock
+            && error.kind() != std::io::ErrorKind::Interrupted
+        {
+            return Err(format!("リポジトリのロックを取得できませんでした: {error}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,6 +417,63 @@ mod tests {
         assert!(probe.try_lock_shared().is_err());
         drop(exclusive);
         assert!(probe.try_lock_shared().is_ok());
+    }
+
+    #[test]
+    fn import_can_cancel_while_waiting_for_repository_lock() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let exclusive = lock_repository(directory.path(), true).expect("exclusive lock");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let path = directory.path().to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ready_tx.send(()).expect("ready");
+            super::lock_repository_for_import(&path, &worker_cancel)
+        });
+        ready_rx.recv().expect("ready");
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            waiter.join().expect("waiter").unwrap_err(),
+            crate::importing::CANCELLED
+        );
+        drop(exclusive);
+    }
+
+    #[test]
+    fn blocking_lock_waits_do_not_starve_async_workers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let exclusive = lock_repository(directory.path(), true).expect("exclusive lock");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let path = directory.path().to_path_buf();
+            let ready_tx = ready_tx.clone();
+            runtime.spawn(async move {
+                ready_tx.send(()).expect("ready");
+                let _guard =
+                    tokio::task::block_in_place(|| lock_repository(&path, false)).expect("lock");
+            });
+        }
+        for _ in 0..2 {
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("waiter");
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            tokio::task::spawn_blocking(|| ()).await.expect("blocking");
+            done_tx.send(()).expect("done");
+        });
+        let resumed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        drop(exclusive);
+        assert!(resumed, "lock waits starved the async runtime");
     }
 
     #[test]

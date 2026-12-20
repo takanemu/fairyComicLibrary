@@ -1,5 +1,16 @@
 fn main() {
-    let mut args = std::env::args_os().skip(1);
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "--import-worker")
+    {
+        if let Err(error) = fairy_comic_library_lib::run_import_worker(&arguments[1..]) {
+            eprintln!("{}", error.chars().take(512).collect::<String>());
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut args = arguments.into_iter();
     let mut mcp = false;
     let mut repository = None;
     while let Some(argument) = args.next() {

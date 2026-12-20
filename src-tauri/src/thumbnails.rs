@@ -771,53 +771,76 @@ fn extract_zip_cover(archive_path: &Path) -> Result<Vec<u8>, String> {
 fn extract_7z_cover(archive_path: &Path) -> Result<Vec<u8>, String> {
     let mut reader = sevenz_rust::SevenZReader::open(archive_path, sevenz_rust::Password::empty())
         .map_err(|error| format!("7zアーカイブを開けませんでした: {error}"))?;
+    if reader.archive().files.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "アーカイブのエントリー数が上限（{MAX_ARCHIVE_ENTRIES}件）を超えています"
+        ));
+    }
+    let has_preferred = reader.archive().files.iter().any(|entry| {
+        !entry.is_directory()
+            && entry.has_stream()
+            && is_supported_image(entry.name())
+            && entry.size() > 0
+            && entry.size() <= MAX_IMAGE_ENTRY_BYTES
+            && cover_priority(entry.name()) == 0
+    });
     let mut cover: Option<(u8, Vec<u8>)> = None;
     let mut image_error = None;
     let mut entry_count = 0_usize;
+    let mut selected = false;
 
-    reader
-        .for_each_entries(|entry, contents| {
-            entry_count += 1;
-            if entry_count > MAX_ARCHIVE_ENTRIES {
-                return Err(sevenz_rust::Error::other(format!(
-                    "アーカイブのエントリー数が上限（{MAX_ARCHIVE_ENTRIES}件）を超えています"
-                )));
-            }
-            if entry.is_directory() || !is_supported_image(entry.name()) || !entry.has_stream() {
-                std::io::copy(contents, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
-                return Ok(true);
-            }
-            if entry.size() == 0 || entry.size() > MAX_IMAGE_ENTRY_BYTES {
-                std::io::copy(contents, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
-                return Ok(true);
-            }
+    let result = reader.for_each_entries(|entry, contents| {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(sevenz_rust::Error::other(format!(
+                "アーカイブのエントリー数が上限（{MAX_ARCHIVE_ENTRIES}件）を超えています"
+            )));
+        }
+        if entry.is_directory() || !is_supported_image(entry.name()) || !entry.has_stream() {
+            std::io::copy(contents, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
+            return Ok(true);
+        }
+        if entry.size() == 0 || entry.size() > MAX_IMAGE_ENTRY_BYTES {
+            std::io::copy(contents, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
+            return Ok(true);
+        }
+        let priority = cover_priority(entry.name());
+        if cover
+            .as_ref()
+            .is_some_and(|(best_priority, _)| priority >= *best_priority)
+        {
+            std::io::copy(contents, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
+            return Ok(true);
+        }
 
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            contents
-                .take(MAX_IMAGE_ENTRY_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(sevenz_rust::Error::io)?;
-            if bytes.len() as u64 > MAX_IMAGE_ENTRY_BYTES {
-                return Ok(true);
-            }
-            match validate_image(&bytes) {
-                Ok(()) => {
-                    let priority = cover_priority(entry.name());
-                    if cover
-                        .as_ref()
-                        .is_none_or(|(best_priority, _)| priority < *best_priority)
-                    {
-                        cover = Some((priority, bytes));
-                    }
-                    Ok(true)
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        contents
+            .take(MAX_IMAGE_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(sevenz_rust::Error::io)?;
+        if bytes.len() as u64 > MAX_IMAGE_ENTRY_BYTES {
+            return Ok(true);
+        }
+        match validate_image(&bytes) {
+            Ok(()) => {
+                cover = Some((priority, bytes));
+                if priority == 0 || !has_preferred {
+                    selected = true;
+                    return Err(sevenz_rust::Error::other("cover selected"));
                 }
-                Err(error) => {
-                    image_error = Some(error);
-                    Ok(true)
-                }
+                Ok(true)
             }
-        })
-        .map_err(|error| format!("7z内のファイルを読み込めませんでした: {error}"))?;
+            Err(error) => {
+                image_error = Some(error);
+                Ok(true)
+            }
+        }
+    });
+    if let Err(error) = result {
+        if !selected {
+            return Err(format!("7z内のファイルを読み込めませんでした: {error}"));
+        }
+    }
 
     cover.map(|(_, bytes)| bytes).ok_or_else(|| {
         image_error.unwrap_or_else(|| {
@@ -1099,6 +1122,77 @@ mod tests {
             writer.write_all(bytes).expect("write zip entry");
         }
         writer.finish().expect("finish zip");
+    }
+
+    fn write_7z(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut writer = sevenz_rust::SevenZWriter::create(path).expect("create 7z");
+        for (name, bytes) in entries {
+            let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+            entry.name = (*name).to_string();
+            entry.has_stream = true;
+            writer
+                .push_archive_entry(entry, Some(Cursor::new(*bytes)))
+                .expect("write entry");
+        }
+        writer.finish().expect("finish 7z");
+    }
+
+    #[test]
+    fn seven_z_cover_skips_later_damaged_streams_after_first_eligible_image() {
+        use std::io::{Seek, SeekFrom};
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("comic.7z");
+        let cover = png_bytes(10, 20);
+        write_7z(
+            &path,
+            &[("001.webp", &cover), ("002.webp", &png_bytes(30, 40))],
+        );
+        let reader = sevenz_rust::SevenZReader::open(&path, sevenz_rust::Password::empty())
+            .expect("open 7z");
+        let archive = reader.archive();
+        assert_eq!(archive.pack_sizes.len(), 2);
+        let offset = 32 + archive.pack_pos + archive.pack_sizes[0];
+        let length = archive.pack_sizes[1] as usize;
+        drop(reader);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.seek(SeekFrom::Start(offset)).expect("seek");
+        file.write_all(&vec![0xff; length])
+            .expect("corrupt second stream");
+        drop(file);
+        let mut reader = sevenz_rust::SevenZReader::open(&path, sevenz_rust::Password::empty())
+            .expect("open damaged archive");
+        assert!(reader
+            .for_each_entries(|_, data| {
+                std::io::copy(data, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
+                Ok(true)
+            })
+            .is_err());
+        assert_eq!(super::extract_7z_cover(&path).expect("cover"), cover);
+    }
+
+    #[test]
+    fn seven_z_cover_preserves_priority_and_falls_back_after_invalid_cover() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("comic.7z");
+        let first = png_bytes(10, 20);
+        let preferred = png_bytes(30, 40);
+        write_7z(
+            &path,
+            &[
+                ("001.webp", &first),
+                ("cover.webp", b"invalid"),
+                ("front.webp", &preferred),
+            ],
+        );
+        assert_eq!(
+            super::extract_7z_cover(&path).expect("preferred"),
+            preferred
+        );
+        write_7z(&path, &[("001.webp", &first), ("cover.webp", b"invalid")]);
+        assert_eq!(super::extract_7z_cover(&path).expect("fallback"), first);
     }
 
     #[test]

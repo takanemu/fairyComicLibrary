@@ -6,13 +6,156 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
     path::Path,
-    process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
+    process::{Command, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime},
 };
 use tokio::fs::{self, File, OpenOptions};
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) const CANCELLED: &str = "インポートを中断しました。";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    pub phase: &'static str,
+    pub cancellable: bool,
+}
+
+#[derive(Clone)]
+pub struct ImportControl {
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<dyn Fn(ImportProgress) + Send + Sync>,
+    pub use_worker: bool,
+}
+
+pub fn run_import_worker(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [operation, source, format, output] = args else {
+        return Err("インポート補助プロセスの引数が不正です。".to_string());
+    };
+    let source = Path::new(source);
+    let format = format
+        .to_str()
+        .ok_or_else(|| "インポート形式が不正です。".to_string())?;
+    if operation == "count" {
+        let count = crate::thumbnails::count_pages(source, format)?;
+        println!(
+            "{}",
+            serde_json::to_string(&count).map_err(|error| error.to_string())?
+        );
+    } else if operation == "cover" {
+        crate::thumbnails::create_thumbnail(source, format, Path::new(output))?;
+    } else if operation == "image" {
+        crate::thumbnails::create_thumbnail_from_file(source, Path::new(output))?;
+    } else {
+        return Err("インポート補助プロセスの操作が不正です。".to_string());
+    }
+    Ok(())
+}
+
+fn run_cancellable_command(
+    mut command: Command,
+    cancel: &AtomicBool,
+    description: &str,
+) -> Result<Output, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED.to_string());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{description}を開始できませんでした: {error}"))?;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            if let Err(error) = child.kill() {
+                match child.try_wait() {
+                    Ok(Some(_)) => {}
+                    state => {
+                        let state_error = state.err().map(|error| error.to_string());
+                        child.wait_with_output().map_err(|wait_error| {
+                            format!("{description}を中断できず、終了も確認できませんでした: {error}; {wait_error}")
+                        })?;
+                        return Err(format!(
+                            "{description}を中断できませんでした: {error}{}",
+                            state_error
+                                .map(|message| format!(" 状態確認失敗: {message}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+            child
+                .wait_with_output()
+                .map_err(|error| format!("{description}の終了を確認できませんでした: {error}"))?;
+            return Err(CANCELLED.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child.wait_with_output().map_err(|error| {
+                    format!("{description}の結果を取得できませんでした: {error}")
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let kill_error = child.kill().err();
+                let wait_error = child.wait_with_output().err();
+                return Err(format!(
+                    "{description}の状態を確認できませんでした: {error}{}{}",
+                    kill_error
+                        .map(|error| format!(" 中断失敗: {error}"))
+                        .unwrap_or_default(),
+                    wait_error
+                        .map(|error| format!(" 終了確認失敗: {error}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+}
+
+fn run_worker(
+    operation: &str,
+    source: &Path,
+    format: &str,
+    output: &Path,
+    cancel: &AtomicBool,
+) -> Result<Output, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("インポート補助プロセスを特定できませんでした: {error}"))?;
+    let mut command = Command::new(executable);
+    command
+        .arg("--import-worker")
+        .arg(operation)
+        .arg(source)
+        .arg(format)
+        .arg(output);
+    let result = run_cancellable_command(command, cancel, "インポート補助プロセス")?;
+    if !result.status.success() {
+        return Err(format!(
+            "インポート補助プロセスが失敗しました: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(result)
+}
+
+impl ImportControl {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            Err(CANCELLED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report(&self, phase: &'static str, cancellable: bool) {
+        (self.progress)(ImportProgress { phase, cancellable });
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -28,8 +171,10 @@ pub enum ImportOutcome {
         archive_id: String,
         relative_path: String,
     },
+    Cancelled,
 }
 
+#[cfg(test)]
 pub async fn import_archive(
     repository_root: &Path,
     source_path: &Path,
@@ -37,11 +182,40 @@ pub async fn import_archive(
     import_archive_with_thumbnail(repository_root, source_path, None).await
 }
 
+#[cfg(test)]
 pub async fn import_archive_with_thumbnail(
     repository_root: &Path,
     source_path: &Path,
     thumbnail_source: Option<&Path>,
 ) -> Result<ImportOutcome, String> {
+    let control = ImportControl {
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(|_| {}),
+        use_worker: false,
+    };
+    import_archive_controlled(repository_root, source_path, thumbnail_source, &control).await
+}
+
+pub async fn import_archive_controlled(
+    repository_root: &Path,
+    source_path: &Path,
+    thumbnail_source: Option<&Path>,
+    control: &ImportControl,
+) -> Result<ImportOutcome, String> {
+    match import_archive_inner(repository_root, source_path, thumbnail_source, control).await {
+        Err(error) if error == CANCELLED => Ok(ImportOutcome::Cancelled),
+        result => result,
+    }
+}
+
+async fn import_archive_inner(
+    repository_root: &Path,
+    source_path: &Path,
+    thumbnail_source: Option<&Path>,
+    control: &ImportControl,
+) -> Result<ImportOutcome, String> {
+    control.report("analyze", true);
+    control.check()?;
     let path_metadata = fs::symlink_metadata(source_path)
         .await
         .map_err(|error| format!("選択したファイルを確認できませんでした: {error}"))?;
@@ -90,9 +264,13 @@ pub async fn import_archive_with_thumbnail(
     };
 
     let lock_path = source_path.clone();
-    let source_lock = tokio::task::spawn_blocking(move || open_shared_locked_file(&lock_path))
-        .await
-        .map_err(|error| format!("元ファイルのロック処理に失敗しました: {error}"))??;
+    let cancel = control.cancel.clone();
+    let source_lock = tokio::task::spawn_blocking(move || {
+        open_shared_locked_file_cancellable(&lock_path, &cancel)
+    })
+    .await
+    .map_err(|error| format!("元ファイルのロック処理に失敗しました: {error}"))??;
+    control.check()?;
     let source_metadata = source_lock
         .metadata()
         .map_err(|error| format!("元ファイルの情報を取得できませんでした: {error}"))?;
@@ -119,9 +297,12 @@ pub async fn import_archive_with_thumbnail(
     let hash_file = source_lock
         .try_clone()
         .map_err(|error| format!("アーカイブのハッシュ計算を開始できませんでした: {error}"))?;
-    let archive_id = tokio::task::spawn_blocking(move || sha256sum_file(hash_file))
+    control.report("hash", true);
+    let cancel = control.cancel.clone();
+    let archive_id = tokio::task::spawn_blocking(move || sha256sum_file(hash_file, &cancel))
         .await
         .map_err(|error| format!("SHA-256計算処理に失敗しました: {error}"))??;
+    control.check()?;
     let file_size = source_metadata.len();
 
     let database_path = repository_root.join("database/library.sqlite3");
@@ -135,12 +316,22 @@ pub async fn import_archive_with_thumbnail(
 
     let count_path = source_path.clone();
     let count_format = extension.clone();
+    let cancel = control.cancel.clone();
+    let use_worker = control.use_worker;
+    control.report("analyze", true);
     let page_count = match tokio::task::spawn_blocking(move || {
-        crate::thumbnails::count_pages(&count_path, &count_format)
+        if use_worker {
+            let output = run_worker("count", &count_path, &count_format, Path::new(""), &cancel)?;
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| format!("ページ数の結果を読み取れませんでした: {error}"))
+        } else {
+            crate::thumbnails::count_pages(&count_path, &count_format)
+        }
     })
     .await
     {
         Ok(Ok(count)) => count,
+        Ok(Err(error)) if error == CANCELLED => return Err(error),
         Ok(Err(error)) => {
             return Err(format!(
                 "ページ数を取得できなかったため、インポートを中止しました: {error}"
@@ -152,6 +343,7 @@ pub async fn import_archive_with_thumbnail(
             ));
         }
     };
+    control.check()?;
 
     let thumbnail_relative_path = if is_video && thumbnail_source.is_none() {
         None
@@ -178,20 +370,44 @@ pub async fn import_archive_with_thumbnail(
         let thumbnail_source = thumbnail_source.clone();
         let thumbnail_archive_path = source_path.clone();
         let thumbnail_format = extension.clone();
+        let cancel = control.cancel.clone();
+        let use_worker = control.use_worker;
+        control.report("thumbnail", true);
         let generated_thumbnail = tokio::task::spawn_blocking(move || match thumbnail_source {
             Some(image_path) => {
-                crate::thumbnails::create_thumbnail_from_file(&image_path, &output_path)
+                if use_worker {
+                    run_worker("image", &image_path, "", &output_path, &cancel).map(|_| ())
+                } else {
+                    crate::thumbnails::create_thumbnail_from_file(&image_path, &output_path)
+                }
             }
-            None => crate::thumbnails::create_thumbnail(
-                &thumbnail_archive_path,
-                &thumbnail_format,
-                &output_path,
-            ),
+            None => {
+                if use_worker {
+                    run_worker(
+                        "cover",
+                        &thumbnail_archive_path,
+                        &thumbnail_format,
+                        &output_path,
+                        &cancel,
+                    )
+                    .map(|_| ())
+                } else {
+                    crate::thumbnails::create_thumbnail(
+                        &thumbnail_archive_path,
+                        &thumbnail_format,
+                        &output_path,
+                    )
+                }
+            }
         })
         .await;
         match generated_thumbnail {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
+                if error == CANCELLED {
+                    remove_cancelled_staging(&staging).await?;
+                    return Err(error);
+                }
                 remove_if_exists(&staging).await;
                 return Err(format!(
                     "パッケージ画像または表紙サムネイルを作成できなかったため、インポートを中止しました: {error}"
@@ -206,6 +422,13 @@ pub async fn import_archive_with_thumbnail(
     } else {
         None
     };
+
+    if let Err(error) = control.check() {
+        if let Some(staging) = &thumbnail_staging_path {
+            remove_cancelled_staging(staging).await?;
+        }
+        return Err(error);
+    }
 
     if !metadata_matches(
         &source_metadata,
@@ -234,18 +457,24 @@ pub async fn import_archive_with_thumbnail(
     let archive_staging_path = repository_root
         .join("archives/.staging")
         .join(next_staging_name());
+    control.report("copy", true);
     let destination_created = match install_archive(
         &source_path,
         &destination,
         &archive_staging_path,
         &archive_id,
+        &control.cancel,
     )
     .await
     {
         Ok(created) => created,
         Err(error) => {
             if let Some(staging) = &thumbnail_staging_path {
-                remove_if_exists(staging).await;
+                if error == CANCELLED {
+                    remove_cancelled_staging(staging).await?;
+                } else {
+                    remove_if_exists(staging).await;
+                }
             }
             remove_empty_directory(destination_directory).await;
             return Err(error);
@@ -255,6 +484,24 @@ pub async fn import_archive_with_thumbnail(
         || fs::canonicalize(&destination)
             .await
             .is_ok_and(|path| path == source_path);
+
+    if control.cancel.load(Ordering::SeqCst) {
+        let staging_error = if let Some(staging) = &thumbnail_staging_path {
+            remove_cancelled_staging(staging).await.err()
+        } else {
+            None
+        };
+        let archive_error = rollback_archive(&destination, destination_created).await;
+        let errors = [staging_error, archive_error]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !errors.is_empty() {
+            return Err(format!("{CANCELLED} {errors}"));
+        }
+        return Err(CANCELLED.to_string());
+    }
 
     let thumbnail_created = if let (Some(staging), Some(thumbnail_destination)) =
         (&thumbnail_staging_path, &thumbnail_destination)
@@ -291,6 +538,25 @@ pub async fn import_archive_with_thumbnail(
         None
     };
 
+    if control.cancel.load(Ordering::SeqCst) {
+        let archive_error = rollback_archive(&destination, destination_created).await;
+        let thumbnail_error = if let Some((path, created)) = thumbnail_created {
+            rollback_archive(&path, created).await
+        } else {
+            None
+        };
+        let errors = [archive_error, thumbnail_error]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return if errors.is_empty() {
+            Err(CANCELLED.to_string())
+        } else {
+            Err(format!("{CANCELLED} {errors}"))
+        };
+    }
+    control.report("finalize", false);
     if let Err(error) = register_archive(
         &database_path,
         &archive_id,
@@ -371,26 +637,43 @@ fn metadata_matches(expected: &std::fs::Metadata, actual: &Option<std::fs::Metad
     })
 }
 
+#[cfg(test)]
 fn open_shared_locked_file(path: &Path) -> Result<StdFile, String> {
-    let file = StdFile::open(path)
-        .map_err(|error| format!("元ファイルを読み取り専用で開けませんでした: {error}"))?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-    if result != 0 {
-        return Err(format!(
-            "元ファイルの共有ロックを取得できませんでした: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(file)
+    open_shared_locked_file_cancellable(path, &AtomicBool::new(false))
 }
 
-fn sha256sum_file(mut file: StdFile) -> Result<String, String> {
+fn open_shared_locked_file_cancellable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<StdFile, String> {
+    let file = StdFile::open(path)
+        .map_err(|error| format!("元ファイルを読み取り専用で開けませんでした: {error}"))?;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock
+            && error.kind() != std::io::ErrorKind::Interrupted
+        {
+            return Err(format!(
+                "元ファイルの共有ロックを取得できませんでした: {error}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn sha256sum_file(mut file: StdFile, cancel: &AtomicBool) -> Result<String, String> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| format!("SHA-256計算の準備に失敗しました: {error}"))?;
-    let output = Command::new("sha256sum")
-        .stdin(Stdio::from(file))
-        .output()
-        .map_err(|error| format!("sha256sumを実行できませんでした: {error}"))?;
+    let mut command = Command::new("sha256sum");
+    command.stdin(Stdio::from(file));
+    let output = run_cancellable_command(command, cancel, "sha256sum")?;
     if !output.status.success() {
         return Err(format!(
             "sha256sumに失敗しました: {}",
@@ -406,13 +689,18 @@ fn sha256sum_file(mut file: StdFile) -> Result<String, String> {
     Ok(digest.to_ascii_lowercase())
 }
 
-async fn hash_file(path: &Path) -> Result<String, String> {
+async fn hash_file(path: &Path, cancel: Arc<AtomicBool>) -> Result<String, String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let file = StdFile::open(&path)
             .map_err(|error| format!("保存済みアーカイブを開けませんでした: {error}"))?;
-        sha256sum_file(file)
-            .map_err(|error| format!("保存済みアーカイブを検証できませんでした: {error}"))
+        sha256sum_file(file, &cancel).map_err(|error| {
+            if error == CANCELLED {
+                error
+            } else {
+                format!("保存済みアーカイブを検証できませんでした: {error}")
+            }
+        })
     })
     .await
     .map_err(|error| format!("保存済みアーカイブの検証処理に失敗しました: {error}"))?
@@ -423,11 +711,12 @@ async fn install_archive(
     destination: &Path,
     staging: &Path,
     archive_id: &str,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
     match fs::hard_link(source, destination).await {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate_existing_archive(destination, archive_id).await
+            validate_existing_archive(destination, archive_id, cancel.clone()).await
         }
         Err(link_error) => {
             let staging_directory = staging
@@ -438,7 +727,11 @@ async fn install_archive(
                 .map_err(|error| {
                     format!("インポート用一時ディレクトリを作成できませんでした: {error}")
                 })?;
-            if let Err(copy_error) = copy_with_cp(source, staging).await {
+            if let Err(copy_error) = copy_with_cp(source, staging, cancel.clone()).await {
+                if copy_error == CANCELLED {
+                    remove_cancelled_staging(staging).await?;
+                    return Err(copy_error);
+                }
                 remove_if_exists(staging).await;
                 return Err(format!(
                     "元ファイルを保存先へ直接配置できませんでした ({link_error})。代替コピーにも失敗しました: {copy_error}"
@@ -462,7 +755,7 @@ async fn install_archive(
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     remove_if_exists(staging).await;
-                    validate_existing_archive(destination, archive_id).await
+                    validate_existing_archive(destination, archive_id, cancel.clone()).await
                 }
                 Err(error) => {
                     remove_if_exists(staging).await;
@@ -473,28 +766,37 @@ async fn install_archive(
     }
 }
 
-async fn validate_existing_archive(destination: &Path, archive_id: &str) -> Result<bool, String> {
-    match hash_file(destination).await {
+async fn validate_existing_archive(
+    destination: &Path,
+    archive_id: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<bool, String> {
+    match hash_file(destination, cancel).await {
         Ok(existing_hash) if existing_hash == archive_id => Ok(false),
         Ok(_) => Err("同じ分散ディレクトリに同名で内容の異なるアーカイブが既にあります。ファイル名はリネームしないため、元ファイルの名前を変更してからインポートしてください。".to_string()),
+        Err(error) if error == CANCELLED => Err(error),
         Err(error) => Err(format!(
             "保存先にファイルがありますが内容を検証できませんでした: {error}"
         )),
     }
 }
 
-async fn copy_with_cp(source: &Path, destination: &Path) -> Result<(), String> {
+async fn copy_with_cp(
+    source: &Path,
+    destination: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
     let source = source.to_path_buf();
     let destination = destination.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let output = Command::new("cp")
+        let mut command = Command::new("cp");
+        command
             .arg("--reflink=auto")
             .arg("--no-preserve=mode")
             .arg("--")
             .arg(&source)
-            .arg(&destination)
-            .output()
-            .map_err(|error| format!("cpを実行できませんでした: {error}"))?;
+            .arg(&destination);
+        let output = run_cancellable_command(command, &cancel, "cp")?;
         if output.status.success() {
             let copied_file = StdFile::options()
                 .write(true)
@@ -842,6 +1144,17 @@ async fn remove_if_exists(path: &Path) {
     }
 }
 
+async fn remove_cancelled_staging(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "中断したインポートの一時ファイルを削除できませんでした ({}): {error}",
+            path.display()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_filename_tags;
@@ -958,6 +1271,98 @@ mod tests {
             .expect("start cover entry");
         zip.write_all(png.get_ref()).expect("write cover entry");
         zip.finish().expect("finish test archive").into_inner()
+    }
+
+    #[test]
+    fn cancellation_stops_and_reaps_child_process() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_cancel = cancel.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            ready_tx.send(()).expect("ready");
+            super::run_cancellable_command(command, &child_cancel, "test child")
+        });
+        ready_rx.recv().expect("started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            thread.join().expect("thread").unwrap_err(),
+            super::CANCELLED
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_registration_rolls_back_owned_files() {
+        let repository = tempfile::tempdir().expect("repository");
+        let source_directory = tempfile::tempdir().expect("source");
+        initialize_repository(repository.path());
+        let source_path = source_directory.path().join("comic.cbz");
+        std::fs::write(&source_path, cbz_bytes([120, 80, 200])).expect("archive");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress_cancel = cancel.clone();
+        let control = super::ImportControl {
+            cancel,
+            progress: std::sync::Arc::new(move |progress| {
+                if progress.phase == "copy" {
+                    progress_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+            use_worker: false,
+        };
+        let outcome =
+            super::import_archive_controlled(repository.path(), &source_path, None, &control)
+                .await
+                .expect("cancel import");
+        assert!(matches!(outcome, ImportOutcome::Cancelled));
+        assert!(source_path.is_file());
+        let connection =
+            rusqlite::Connection::open(repository.path().join("database/library.sqlite3"))
+                .expect("database");
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+        assert_eq!(
+            std::fs::read_dir(repository.path().join("archives"))
+                .expect("archives")
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(repository.path().join("thumbnails/.staging"))
+                .expect("staging")
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_finalization_keeps_committed_import() {
+        let repository = tempfile::tempdir().expect("repository");
+        let source_directory = tempfile::tempdir().expect("source");
+        initialize_repository(repository.path());
+        let source_path = source_directory.path().join("comic.cbz");
+        std::fs::write(&source_path, cbz_bytes([120, 80, 200])).expect("archive");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress_cancel = cancel.clone();
+        let control = super::ImportControl {
+            cancel,
+            progress: std::sync::Arc::new(move |progress| {
+                if progress.phase == "finalize" {
+                    assert!(!progress.cancellable);
+                    progress_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+            use_worker: false,
+        };
+        let outcome =
+            super::import_archive_controlled(repository.path(), &source_path, None, &control)
+                .await
+                .expect("complete import");
+        assert!(matches!(outcome, ImportOutcome::Imported { .. }));
+        assert!(!source_path.exists());
     }
 
     #[tokio::test]

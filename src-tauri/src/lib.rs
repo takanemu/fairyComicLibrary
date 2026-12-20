@@ -11,6 +11,10 @@ mod sync;
 mod thumbnails;
 mod video;
 
+pub fn run_import_worker(args: &[std::ffi::OsString]) -> Result<(), String> {
+    importing::run_import_worker(args)
+}
+
 use std::{
     borrow::Cow,
     sync::{
@@ -24,6 +28,7 @@ use tokio::sync::Mutex as AsyncMutex;
 pub struct AppState {
     repository_path: Mutex<Option<std::path::PathBuf>>,
     import_lock: AsyncMutex<()>,
+    import_cancel: Arc<AtomicBool>,
     repository_open_lock: AsyncMutex<()>,
     repository_cancel: Arc<AtomicBool>,
     convert_cancel: Arc<AtomicBool>,
@@ -40,6 +45,7 @@ pub fn run() {
         .manage(AppState {
             repository_path: Mutex::new(None),
             import_lock: AsyncMutex::new(()),
+            import_cancel: Arc::new(AtomicBool::new(false)),
             repository_open_lock: AsyncMutex::new(()),
             repository_cancel: Arc::new(AtomicBool::new(false)),
             convert_cancel: Arc::new(AtomicBool::new(false)),
@@ -63,6 +69,8 @@ pub fn run() {
             commands::open_repository,
             commands::cancel_repository_open,
             commands::import_archive,
+            commands::begin_import_batch,
+            commands::cancel_import,
             commands::list_archives,
             commands::list_archive_page,
             commands::list_tags,

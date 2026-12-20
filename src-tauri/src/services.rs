@@ -40,6 +40,17 @@ impl LibraryService {
         Self::with_lock(repository_root, true)
     }
 
+    pub fn exclusive_for_import(
+        repository_root: PathBuf,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let guard = crate::repository::lock_repository_for_import(&repository_root, cancel)?;
+        crate::repository::ensure_healthy(&repository_root)?;
+        let mut service = Self::new(repository_root);
+        service._repository_guard = Some(Arc::new(guard));
+        Ok(service)
+    }
+
     fn with_lock(repository_root: PathBuf, exclusive: bool) -> Result<Self, String> {
         let guard = crate::repository::lock_repository(&repository_root, exclusive)?;
         crate::repository::ensure_healthy(&repository_root)?;
@@ -256,8 +267,10 @@ impl LibraryService {
         &self,
         path: &Path,
         thumbnail_path: Option<&Path>,
+        control: &importing::ImportControl,
     ) -> Result<importing::ImportOutcome, String> {
-        importing::import_archive_with_thumbnail(&self.repository_root, path, thumbnail_path).await
+        importing::import_archive_controlled(&self.repository_root, path, thumbnail_path, control)
+            .await
     }
 
     pub fn backup_repository(

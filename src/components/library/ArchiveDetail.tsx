@@ -27,6 +27,7 @@ type Props = {
   onRegenerateCover: (entryName: string | null) => Promise<void>;
   onSetPackageImage: (path: string) => Promise<void>;
   onConvert: () => void;
+  importBusy: boolean;
   onUnmanage: () => void;
   unmanageBusy: boolean;
 };
@@ -43,6 +44,7 @@ export function ArchiveDetail({
   onRegenerateCover,
   onSetPackageImage,
   onConvert,
+  importBusy,
   onUnmanage,
   unmanageBusy,
 }: Props) {
@@ -306,7 +308,7 @@ export function ArchiveDetail({
           {isConvertible(archive.format) && (
             <button
               className="mt-2 w-full rounded-lg border border-white/[0.08] px-2 py-2 text-xs font-medium text-white transition hover:bg-white/[0.05] disabled:opacity-50"
-              disabled={coverBusy}
+              disabled={coverBusy || importBusy}
               onClick={onConvert}
               title="PNG/JPEGをAVIFへ変換し、7zで再アーカイブします"
               type="button"

@@ -155,6 +155,7 @@ pub async fn import_archive(
     path: String,
     thumbnail_path: Option<String>,
     state: State<'_, AppState>,
+    on_progress: tauri::ipc::Channel<crate::importing::ImportProgress>,
 ) -> Result<crate::importing::ImportOutcome, String> {
     let repository_path = state
         .repository_path
@@ -165,15 +166,65 @@ pub async fn import_archive(
         .clone()
         .ok_or_else(|| "先にアプリ管理リポジトリを選択してください。".to_string())?;
 
-    let _import_guard = state.import_lock.lock().await;
+    let _ = on_progress.send(crate::importing::ImportProgress {
+        phase: "waiting",
+        cancellable: true,
+    });
+    let _import_guard = loop {
+        if state
+            .import_cancel
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(crate::importing::ImportOutcome::Cancelled);
+        }
+        match state.import_lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    let cancel = state.import_cancel.clone();
+    let lock_cancel = cancel.clone();
+    let service = match tokio::task::spawn_blocking(move || {
+        LibraryService::exclusive_for_import(repository_path, &lock_cancel)
+    })
+    .await
+    .map_err(|error| format!("リポジトリのロック処理に失敗しました: {error}"))?
+    {
+        Ok(service) => service,
+        Err(error) if error == crate::importing::CANCELLED => {
+            return Ok(crate::importing::ImportOutcome::Cancelled);
+        }
+        Err(error) => return Err(error),
+    };
+    let control = crate::importing::ImportControl {
+        cancel,
+        progress: std::sync::Arc::new(move |progress| {
+            let _ = on_progress.send(progress);
+        }),
+        use_worker: true,
+    };
     let thumbnail_path = thumbnail_path.map(PathBuf::from);
-    LibraryService::exclusive(repository_path)?
-        .import_archive(&PathBuf::from(path), thumbnail_path.as_deref())
+    service
+        .import_archive(&PathBuf::from(path), thumbnail_path.as_deref(), &control)
         .await
 }
 
+#[tauri::command]
+pub fn begin_import_batch(state: State<'_, AppState>) {
+    state
+        .import_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn cancel_import(state: State<'_, AppState>) {
+    state
+        .import_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn current_service(state: &State<'_, AppState>) -> Result<LibraryService, String> {
-    repository_service(state, false)
+    tokio::task::block_in_place(|| repository_service(state, false))
 }
 
 fn repository_service(
@@ -352,7 +403,7 @@ pub async fn backup_repository(
 ) -> Result<crate::maintenance::BackupSummary, String> {
     // インポートと同時に走らせると、ファイルとDBの対応が崩れた状態でコピーしかねない。
     let _import_guard = state.import_lock.lock().await;
-    let service = repository_service(&state, true)?;
+    let service = tokio::task::block_in_place(|| repository_service(&state, true))?;
     tokio::task::spawn_blocking(move || service.backup_repository(&PathBuf::from(destination)))
         .await
         .map_err(|error| format!("バックアップ処理に失敗しました: {error}"))?
@@ -380,7 +431,7 @@ async fn with_exclusive_repository<T: Send + 'static>(
 ) -> Result<T, String> {
     // インポート・バックアップと同時にサムネイルを差し替えないよう直列化する。
     let _guard = state.import_lock.lock().await;
-    let service = repository_service(state, true)?;
+    let service = tokio::task::block_in_place(|| repository_service(state, true))?;
     tokio::task::spawn_blocking(move || work(service))
         .await
         .map_err(|error| format!("処理に失敗しました: {error}"))?
