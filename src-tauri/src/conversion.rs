@@ -230,6 +230,15 @@ fn plan_entries(archive: &mut ZipArchive<File>) -> Result<Vec<PlanItem>, String>
     Ok(items)
 }
 
+fn has_only_webp_images(plan: &[PlanItem]) -> bool {
+    let mut images = plan
+        .iter()
+        .filter(|item| crate::thumbnails::is_page_image(&item.name))
+        .peekable();
+    images.peek().is_some()
+        && images.all(|item| lowercase_extension(&item.name).as_deref() == Some("webp"))
+}
+
 fn is_animated_png(bytes: &[u8]) -> bool {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return false;
@@ -583,6 +592,7 @@ fn run_conversion(
     if plan.is_empty() {
         return Err("変換できるファイルがアーカイブ内にありません。".to_string());
     }
+    let webp_only = has_only_webp_images(&plan);
     state.phase = "convert";
     state.total_entries = plan.len() as u64;
     state.total_bytes = plan.iter().map(|item| item.size).sum();
@@ -681,7 +691,7 @@ fn run_conversion(
     let new_size = fs::metadata(staging)
         .map_err(|error| format!("変換結果を確認できませんでした: {error}"))?
         .len();
-    if new_size >= original_size {
+    if new_size >= original_size && !webp_only {
         return Ok(ConvertOutcome::NotSmaller {
             original_size,
             new_size,
@@ -2102,26 +2112,38 @@ mod tests {
     }
 
     fn setup(entries: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, String) {
+        setup_with_compression(entries, zip::CompressionMethod::Stored, "cbz")
+    }
+
+    fn setup_with_compression(
+        entries: &[(&str, Vec<u8>)],
+        compression: zip::CompressionMethod,
+        extension: &str,
+    ) -> (tempfile::TempDir, String) {
         let root = tempfile::tempdir().expect("repository");
         std::fs::create_dir_all(root.path().join("database")).expect("db dir");
         crate::database::initialize(&root.path().join(DATABASE)).expect("init");
         let temporary_archive_dir = root.path().join("archives/.setup");
         std::fs::create_dir_all(&temporary_archive_dir).expect("temporary archive dir");
-        let temporary_archive = temporary_archive_dir.join("sample.cbz");
+        let filename = format!("sample.{extension}");
+        let temporary_archive = temporary_archive_dir.join(&filename);
         let file = File::create(&temporary_archive).expect("zip");
         let mut zip = zip::ZipWriter::new(file);
         for (name, bytes) in entries {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .expect("entry");
+            zip.start_file(
+                *name,
+                zip::write::SimpleFileOptions::default().compression_method(compression),
+            )
+            .expect("entry");
             zip.write_all(bytes).expect("write");
         }
         zip.finish().expect("finish");
         let id = hash_file(&temporary_archive).expect("hash archive");
         let archive_dir = root.path().join(format!("archives/{}", &id[..2]));
         std::fs::create_dir_all(&archive_dir).expect("archive dir");
-        std::fs::rename(&temporary_archive, archive_dir.join("sample.cbz")).expect("move archive");
+        std::fs::rename(&temporary_archive, archive_dir.join(&filename)).expect("move archive");
         std::fs::remove_dir(temporary_archive_dir).expect("remove temporary archive dir");
-        let size = std::fs::metadata(archive_dir.join("sample.cbz"))
+        let size = std::fs::metadata(archive_dir.join(&filename))
             .expect("meta")
             .len();
         let thumbnail_dir = root.path().join(format!("thumbnails/{}", &id[..2]));
@@ -2138,7 +2160,7 @@ mod tests {
                     .is_some_and(|extension| {
                         matches!(
                             extension.to_ascii_lowercase().as_str(),
-                            "jpg" | "jpeg" | "png"
+                            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif"
                         )
                     })
             })
@@ -2147,10 +2169,12 @@ mod tests {
             .execute(
                 "INSERT INTO archives (archive_id, original_filename, relative_path, format,
                     file_size, thumbnail_relative_path, is_favorite, imported_at, page_count)
-                 VALUES (?1, 'sample.cbz', ?2, 'cbz', ?3, ?4, 1, '2026-01-01T00:00:00Z', ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, '2026-01-01T00:00:00Z', ?7)",
                 params![
                     id,
-                    format!("archives/{}/sample.cbz", &id[..2]),
+                    filename,
+                    format!("archives/{}/{filename}", &id[..2]),
+                    extension,
                     size as i64,
                     format!("thumbnails/{}/{id}.webp", &id[..2]),
                     page_count
@@ -2175,6 +2199,134 @@ mod tests {
     fn fake_avif_encoder(_input: &Path, output: &Path, _speed: u8) -> Result<(), String> {
         fs::write(output, b"\0\0\0\x18ftypavif0000")
             .map_err(|error| format!("test AVIF write failed: {error}"))
+    }
+
+    #[test]
+    fn repackages_webp_even_when_larger_and_preserves_contents_and_metadata() {
+        let mut webp = Vec::new();
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP)
+            .expect("webp");
+        webp.resize(32_768, 0);
+        let (root, old_id) = setup_with_compression(
+            &[("pages/001.WeBp", webp.clone())],
+            zip::CompressionMethod::Deflated,
+            "zip",
+        );
+        let mut encode = |_: &Path, _: &Path, _: u8| panic!("WebP must not be encoded");
+        let mut phases = Vec::new();
+        let outcome = convert_archive(
+            root.path(),
+            &old_id,
+            6,
+            &AtomicBool::new(false),
+            &mut encode,
+            &mut |progress| phases.push(progress.phase),
+        )
+        .expect("convert");
+        let ConvertOutcome::Converted {
+            archive_id,
+            relative_path,
+            original_size,
+            new_size,
+            converted_images,
+            ..
+        } = outcome
+        else {
+            panic!("expected conversion, got {outcome:?}");
+        };
+        assert!(new_size >= original_size, "{original_size} -> {new_size}");
+        assert_eq!(converted_images, 0);
+        assert!(relative_path.ends_with("/sample.7z"));
+        assert!(phases.contains(&"verify") && phases.contains(&"finalize"));
+        let connection = Connection::open(root.path().join(DATABASE)).expect("database");
+        let (converted_from, favorite, page_count, tags): (String, i64, i64, i64) = connection
+            .query_row(
+                "SELECT converted_from, is_favorite, page_count,
+                    (SELECT COUNT(*) FROM archive_tags WHERE archive_id = ?1)
+                 FROM archives WHERE archive_id = ?1",
+                [&archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("converted row");
+        assert_eq!(
+            (converted_from, favorite, page_count, tags),
+            (old_id.clone(), 1, 1, 1)
+        );
+        assert!(!row_exists(&connection, &old_id).expect("old row"));
+        assert!(!root
+            .path()
+            .join(format!("archives/{}/sample.zip", &old_id[..2]))
+            .exists());
+        let mut reader = sevenz_rust::SevenZReader::open(
+            root.path().join(relative_path),
+            sevenz_rust::Password::empty(),
+        )
+        .expect("open 7z");
+        let mut entries = Vec::new();
+        reader
+            .for_each_entries(|entry, content| {
+                let mut bytes = Vec::new();
+                content.read_to_end(&mut bytes)?;
+                entries.push((entry.name().to_string(), bytes));
+                Ok(true)
+            })
+            .expect("read 7z");
+        assert_eq!(entries, vec![("pages/001.WeBp".to_string(), webp)]);
+    }
+
+    #[test]
+    fn size_exception_is_limited_to_webp_only_images() {
+        for (names, expected) in [
+            (vec!["notes.txt"], false),
+            (vec!["001.WeBp", "notes.txt"], true),
+            (vec!["001.webp", "002.gif"], false),
+            (vec!["001.webp", "002.png"], false),
+            (vec!["001.webp", "002.avif"], false),
+        ] {
+            let entries: Vec<_> = names
+                .into_iter()
+                .map(|name| (name, vec![0; 32_768]))
+                .collect();
+            let (root, id) =
+                setup_with_compression(&entries, zip::CompressionMethod::Deflated, "cbz");
+            let file = File::open(
+                root.path()
+                    .join(format!("archives/{}/sample.cbz", &id[..2])),
+            )
+            .expect("open archive");
+            let mut archive = ZipArchive::new(file).expect("zip");
+            let plan = plan_entries(&mut archive).expect("plan");
+            assert_eq!(has_only_webp_images(&plan), expected);
+        }
+    }
+
+    #[test]
+    fn non_webp_archive_that_grows_keeps_the_original() {
+        let (root, id) = setup_with_compression(
+            &[("notes.txt", vec![0; 32_768])],
+            zip::CompressionMethod::Deflated,
+            "cbz",
+        );
+        let mut encode = fake_avif_encoder;
+        let outcome = convert_archive(
+            root.path(),
+            &id,
+            6,
+            &AtomicBool::new(false),
+            &mut encode,
+            &mut |_| {},
+        )
+        .expect("conversion");
+        assert!(matches!(outcome, ConvertOutcome::NotSmaller { .. }));
+        assert!(root
+            .path()
+            .join(format!("archives/{}/sample.cbz", &id[..2]))
+            .is_file());
+        assert!(!root
+            .path()
+            .join(format!("archives/.staging/{id}.convert.part"))
+            .exists());
     }
 
     #[test]

@@ -20,7 +20,7 @@ type Props = {
 
 const phaseLabels: Record<ConvertPhase, string> = {
   analyze: "アーカイブを解析しています",
-  convert: "画像をAVIFへ変換しています",
+  convert: "画像を処理しています",
   write: "7zを書き出しています",
   verify: "変換結果を検証しています",
   finalize: "保存先へ確定しています",
@@ -195,6 +195,7 @@ export function ConvertDialog({ archives, onBusyChange, onComplete, onClose }: P
             </p>
             <ul className="mt-3 list-disc space-y-1.5 pl-5 text-xs leading-5 text-slate-300">
               <li>PNG/JPEGをAVIFへ変換し、7zで再アーカイブします。</li>
+              <li>画像がWebPのみの場合はそのまま7zにまとめます。元より大きくなる場合もあります。</li>
               <li>画質は非可逆です。JPEGは再圧縮により二重に劣化します。</li>
               <li>変換成功時は元アーカイブを削除し、お気に入りとタグを引き継ぎます。</li>
               <li>変換中は他の操作ができません。中断すると残りの変換も行いません。</li>

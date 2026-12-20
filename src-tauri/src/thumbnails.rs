@@ -215,7 +215,7 @@ fn is_selectable_image(name: &str) -> bool {
     is_supported_image(name) && !name.split(['/', '\\']).any(|part| part == "..")
 }
 
-fn is_page_image(name: &str) -> bool {
+pub(crate) fn is_page_image(name: &str) -> bool {
     matches!(
         Path::new(name)
             .extension()
