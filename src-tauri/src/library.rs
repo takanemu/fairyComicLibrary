@@ -190,6 +190,28 @@ fn group_tags_by_category(
     Ok(categories)
 }
 
+fn tag_filter(connection: &Connection, tag_ids: &[i64]) -> Result<String, String> {
+    if tag_ids.is_empty() {
+        return Ok(String::new());
+    }
+
+    let conditions = group_tags_by_category(connection, tag_ids)?
+        .values()
+        .map(|ids| {
+            let ids_str = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            format!(
+                "EXISTS(SELECT 1 FROM archive_tags x
+                        WHERE x.archive_id = a.archive_id AND x.tag_id IN ({ids_str}))"
+            )
+        })
+        .collect::<Vec<_>>();
+    if conditions.is_empty() {
+        Ok("AND 0".to_string())
+    } else {
+        Ok(format!("AND {}", conditions.join(" AND ")))
+    }
+}
+
 pub fn list_archives(
     repository_root: &Path,
     query: &ArchiveQuery,
@@ -227,23 +249,7 @@ pub fn list_archives(
         })
         .unwrap_or_default();
 
-    // タグをカテゴリごとにグループ化し、各カテゴリについて EXISTS 条件を生成
-    let tag_filter = if query.tag_ids.is_empty() {
-        String::new()
-    } else {
-        let tag_by_category = group_tags_by_category(&connection, &query.tag_ids)?;
-        let mut conditions = Vec::new();
-
-        for (category, ids) in tag_by_category.iter() {
-            let ids_str = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-            conditions.push(format!(
-                "EXISTS(SELECT 1 FROM archive_tags x JOIN tags t ON t.id = x.tag_id
-                        WHERE x.archive_id = a.archive_id AND t.category = '{category}' AND t.id IN ({ids_str}))"
-            ));
-        }
-
-        format!("AND {}", conditions.join(" AND "))
-    };
+    let tag_filter = tag_filter(&connection, &query.tag_ids)?;
 
     let (sql, search_param) = if let Some(search_term) = search {
         let search_condition = "AND (
@@ -439,22 +445,7 @@ fn count_archives(repository_root: &Path, query: &ArchiveQuery) -> Result<u64, S
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let tag_filter = if query.tag_ids.is_empty() {
-        String::new()
-    } else {
-        let tag_by_category = group_tags_by_category(&connection, &query.tag_ids)?;
-        let conditions = tag_by_category
-            .values()
-            .map(|ids| {
-                let ids_str = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-                format!(
-                    "EXISTS(SELECT 1 FROM archive_tags x
-                            WHERE x.archive_id = a.archive_id AND x.tag_id IN ({ids_str}))"
-                )
-            })
-            .collect::<Vec<_>>();
-        format!("AND {}", conditions.join(" AND "))
-    };
+    let tag_filter = tag_filter(&connection, &query.tag_ids)?;
     let search_filter = if search.is_some() {
         "AND (
             a.original_filename LIKE :search ESCAPE '\\'
@@ -1874,6 +1865,40 @@ mod tests {
         assert_eq!(names(root, &query(vec![a1.id, a2.id])).len(), 2);
         assert_eq!(names(root, &query(vec![a1.id, c1.id])), ["Alpha_100%.cbz"]);
         assert!(names(root, &query(vec![a2.id, c1.id])).is_empty());
+    }
+
+    #[test]
+    fn filtering_by_deleted_tags_returns_no_matches() {
+        let repository = repository_with_archives();
+        let root = repository.path();
+        let existing = add_tag(root, &id(1), "series", "Existing").expect("add existing tag");
+        let deleted = add_tag(root, &id(0), "author", "Deleted").expect("add tag");
+        remove_tag(root, &id(0), deleted.id).expect("remove tag");
+
+        for recent_only in [false, true] {
+            for search in [None, Some("Alpha".to_string())] {
+                let query = ArchiveQuery {
+                    tag_ids: vec![deleted.id],
+                    recent_only,
+                    search,
+                    ..Default::default()
+                };
+                assert!(list_archives(root, &query)
+                    .expect("list archives")
+                    .is_empty());
+                let page = list_archive_page(root, &query, 0).expect("list archive page");
+                assert!(page.items.is_empty());
+                assert_eq!(page.total, 0);
+            }
+        }
+
+        let query = ArchiveQuery {
+            tag_ids: vec![deleted.id, existing.id],
+            ..Default::default()
+        };
+        let page = list_archive_page(root, &query, 0).expect("list with mixed tag IDs");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].filename, "beta.zip");
     }
 
     #[test]
