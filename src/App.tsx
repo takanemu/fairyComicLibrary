@@ -12,10 +12,12 @@ import { listen } from "@tauri-apps/api/event";
 import importButtonIcon from "./assets/book-import.png";
 import { ConvertResult } from "./components/library/ConvertDialog";
 import { LibraryView } from "./components/library/LibraryView";
+import { OrphanArchivesDialog } from "./components/library/OrphanArchivesDialog";
 import { TagTree } from "./components/library/TagTree";
 import {
   ArchiveQuery,
   ArchiveSortBy,
+  OrphanArchive,
   SortDirection,
   TagCategory,
   TagWithCount,
@@ -209,6 +211,7 @@ function App() {
   const [isCancellingImport, setIsCancellingImport] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
+  const [showOrphans, setShowOrphans] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [view, setView] = useState<LibraryViewId>("all");
@@ -361,6 +364,18 @@ function App() {
   }
 
   canImportRef.current = repository !== null;
+
+  const refreshOrphanWarning = useCallback((repositoryPath: string, archives: OrphanArchive[]) => {
+    setRepository((current) => {
+      if (!current || current.path !== repositoryPath) return current;
+      const warnings = current.warnings.filter((warning) => !warning.startsWith("未登録のアーカイブファイルが"));
+      if (archives.length > 0) {
+        const samples = archives.slice(0, 5).map((item) => item.relativePath).join("、");
+        warnings.push(`未登録のアーカイブファイルが${archives.length}件見つかりました（${samples}${archives.length > 5 ? " ほか" : ""}）。内容を確認してから削除できます。`);
+      }
+      return { ...current, warnings };
+    });
+  }, []);
 
   async function regenerateMissing() {
     setError(null);
@@ -1358,6 +1373,16 @@ function App() {
                     {isRegenerating ? "再作成中…" : "欠けたサムネイルを再作成"}
                   </button>
                 )}
+                {repository.warnings.some((warning) => warning.startsWith("未登録のアーカイブファイルが")) && (
+                  <button
+                    className="mt-2 rounded-lg border border-amber-300/30 px-3 py-1.5 text-xs font-medium text-amber-100 transition hover:bg-amber-300/10 disabled:opacity-50"
+                    disabled={isImporting || isConverting}
+                    onClick={() => setShowOrphans(true)}
+                    type="button"
+                  >
+                    未登録ファイルを確認
+                  </button>
+                )}
               </div>
             )}
 
@@ -1415,6 +1440,14 @@ function App() {
           </div>
         </section>
       </main>
+      {showOrphans && repository && (
+        <OrphanArchivesDialog
+          key={repository.path}
+          repositoryPath={repository.path}
+          onClose={() => setShowOrphans(false)}
+          onRefresh={refreshOrphanWarning}
+        />
+      )}
       {isImporting && (
         <div className="fixed bottom-24 right-6 z-[80] w-72 rounded-xl border border-white/10 bg-[#15171d] p-4 shadow-xl" role="status">
           <p className="text-xs font-medium text-slate-100">

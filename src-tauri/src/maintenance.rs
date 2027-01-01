@@ -1,8 +1,11 @@
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const MAX_REPORTED_FILES: usize = 5;
@@ -13,6 +16,28 @@ const DATABASE: &str = "database/library.sqlite3";
 #[serde(rename_all = "camelCase")]
 pub struct VerificationReport {
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanArchive {
+    pub relative_path: String,
+    pub file_size: u64,
+    pub identity: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanDeletionSummary {
+    pub deleted: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanMoveSummary {
+    pub moved: usize,
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -137,8 +162,49 @@ pub(crate) fn preflight(root: &Path, cancel: &std::sync::atomic::AtomicBool) -> 
 }
 
 fn cleanup_staging_debris(root: &Path, report: &mut VerificationReport) {
+    match has_pending_conversion_recovery(root) {
+        Ok(false) => {}
+        Ok(true) => {
+            report.warnings.push(
+                "未解決の変換回復情報があるため、一時ファイルを削除せず保護しました。".to_string(),
+            );
+            return;
+        }
+        Err(error) => {
+            report
+                .warnings
+                .push(format!("一時ファイルを保護しました: {error}"));
+            return;
+        }
+    }
     for relative_directory in ["archives/.staging", "thumbnails/.staging"] {
         let staging_directory = root.join(relative_directory);
+        let parent = staging_directory
+            .parent()
+            .expect("staging directory has parent");
+        let safe_directory = |path: &Path| -> Result<Option<bool>, std::io::Error> {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => Ok(Some(metadata.file_type().is_dir())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        match (safe_directory(parent), safe_directory(&staging_directory)) {
+            (Ok(Some(true)), Ok(Some(true))) => {}
+            (Ok(None), Ok(None)) | (Ok(Some(true)), Ok(None)) => continue,
+            (Err(error), _) | (_, Err(error)) => {
+                report.warnings.push(format!(
+                    "起動時に一時退避先 {relative_directory} を確認できませんでした: {error}"
+                ));
+                continue;
+            }
+            _ => {
+                report.warnings.push(format!(
+                    "一時退避先 {relative_directory} が通常のディレクトリではないため、削除せず保護しました。"
+                ));
+                continue;
+            }
+        }
         let entries = match fs::read_dir(&staging_directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -161,6 +227,17 @@ fn cleanup_staging_debris(root: &Path, report: &mut VerificationReport) {
                 }
             };
             let path = entry.path();
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_none_or(|name| name.ends_with(".unmanage.part") || name.ends_with(".backup"))
+            {
+                report.warnings.push(format!(
+                    "復旧に必要な可能性がある一時ファイル {} は削除せず保護しました。内容を確認してください。",
+                    path.display()
+                ));
+                continue;
+            }
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -171,11 +248,14 @@ fn cleanup_staging_debris(root: &Path, report: &mut VerificationReport) {
                     continue;
                 }
             };
-            let removed = if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
+            if metadata.is_dir() {
+                report.warnings.push(format!(
+                    "一時退避先のディレクトリ {} は削除せず保護しました。内容を確認してください。",
+                    path.display()
+                ));
+                continue;
+            }
+            let removed = fs::remove_file(&path);
             if let Err(error) = removed {
                 report.warnings.push(format!(
                     "起動時に一時ファイル {} を削除できませんでした: {error}",
@@ -184,6 +264,346 @@ fn cleanup_staging_debris(root: &Path, report: &mut VerificationReport) {
             }
         }
     }
+}
+
+fn archive_directory(root: &Path) -> Result<PathBuf, String> {
+    let path = root.join("archives");
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("アーカイブディレクトリを確認できませんでした: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err("アーカイブディレクトリが通常のディレクトリではありません。".to_string());
+    }
+    Ok(path)
+}
+
+fn orphan_identity(metadata: &fs::Metadata) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+fn is_archive_prefix(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn list_orphan_archives(root: &Path) -> Result<Vec<OrphanArchive>, String> {
+    let archive_root = archive_directory(root)?;
+    let connection = Connection::open_with_flags(
+        root.join(DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("DBを読み取れませんでした: {error}"))?;
+    let mut statement = connection
+        .prepare("SELECT relative_path, thumbnail_relative_path FROM archives")
+        .map_err(|error| format!("登録済みファイルを確認できませんでした: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|error| format!("登録済みファイルを確認できませんでした: {error}"))?;
+    let mut referenced = HashSet::new();
+    for row in rows {
+        let (archive, thumbnail) =
+            row.map_err(|error| format!("登録済みファイルを読み取れませんでした: {error}"))?;
+        for relative in std::iter::once(archive).chain(thumbnail) {
+            if !is_safe_relative(&relative) {
+                return Err(format!("リポジトリ内の参照パスが不正です（{relative}）。"));
+            }
+            match fs::canonicalize(root.join(&relative)) {
+                Ok(path) if path.starts_with(root) => {
+                    referenced.insert(path);
+                }
+                Ok(_) => return Err(format!("{relative} がリポジトリの外を参照しています。")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{relative} を確認できませんでした: {error}")),
+            }
+        }
+    }
+
+    let prefixes = fs::read_dir(&archive_root)
+        .map_err(|error| format!("アーカイブを一覧できませんでした: {error}"))?;
+    let mut orphans = Vec::new();
+    for prefix in prefixes {
+        let prefix =
+            prefix.map_err(|error| format!("ディレクトリを確認できませんでした: {error}"))?;
+        let name = prefix.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_archive_prefix(name) {
+            continue;
+        }
+        let kind = prefix.file_type().map_err(|error| {
+            format!(
+                "{} を確認できませんでした: {error}",
+                prefix.path().display()
+            )
+        })?;
+        if !kind.is_dir() {
+            return Err(format!(
+                "archives/{name} は通常のディレクトリではありません。"
+            ));
+        }
+        let entries = fs::read_dir(prefix.path())
+            .map_err(|error| format!("archives/{name} を読み取れませんでした: {error}"))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("ファイルを確認できませんでした: {error}"))?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
+                format!("{} を確認できませんでした: {error}", entry.path().display())
+            })?;
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if referenced.contains(&path) {
+                continue;
+            }
+            let filename = entry.file_name();
+            let filename = filename
+                .to_str()
+                .ok_or_else(|| format!("{} のファイル名を表示できません。", path.display()))?;
+            orphans.push(OrphanArchive {
+                relative_path: format!("archives/{name}/{filename}"),
+                file_size: metadata.len(),
+                identity: orphan_identity(&metadata),
+            });
+        }
+    }
+    orphans.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(orphans)
+}
+
+fn has_pending_conversion_recovery(root: &Path) -> Result<bool, String> {
+    let recovery = root.join("database/.conversion-recovery");
+    match fs::read_dir(&recovery) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry
+                    .map_err(|error| format!("変換回復情報を確認できませんでした: {error}"))?;
+                if entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("変換回復情報を確認できませんでした: {error}")),
+    }
+    Ok(false)
+}
+
+fn checked_orphan_path(
+    root: &Path,
+    item: &OrphanArchive,
+    current: &HashMap<String, OrphanArchive>,
+) -> Result<PathBuf, String> {
+    if current.get(&item.relative_path) != Some(item) {
+        return Err(
+            "確認後にファイルまたはDBの状態が変わりました。再確認してください。".to_string(),
+        );
+    }
+    archive_directory(root)?;
+    let path = root.join(&item.relative_path);
+    let parent = path.parent().ok_or("ファイルの場所が不正です。")?;
+    if !fs::symlink_metadata(parent)
+        .map_err(|error| format!("親ディレクトリを確認できませんでした: {error}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("親ディレクトリが変更されました。".to_string());
+    }
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("ファイルを確認できませんでした: {error}"))?;
+    if !metadata.file_type().is_file() || orphan_identity(&metadata) != item.identity {
+        return Err("確認後にファイルが変更されました。再確認してください。".to_string());
+    }
+    Ok(path)
+}
+
+pub fn delete_orphan_archives(
+    root: &Path,
+    selected: &[OrphanArchive],
+) -> Result<OrphanDeletionSummary, String> {
+    if has_pending_conversion_recovery(root)? {
+        return Err(
+            "未解決の変換回復情報があるため削除できません。先に復旧してください。".to_string(),
+        );
+    }
+    let current: HashMap<_, _> = list_orphan_archives(root)?
+        .into_iter()
+        .map(|item| (item.relative_path.clone(), item))
+        .collect();
+    let mut summary = OrphanDeletionSummary {
+        deleted: 0,
+        failures: Vec::new(),
+    };
+    for item in selected {
+        let result = (|| {
+            let path = checked_orphan_path(root, item, &current)?;
+            fs::remove_file(path).map_err(|error| format!("削除できませんでした: {error}"))
+        })();
+        match result {
+            Ok(()) => summary.deleted += 1,
+            Err(error) => summary
+                .failures
+                .push(format!("{}: {error}", item.relative_path)),
+        }
+    }
+    Ok(summary)
+}
+
+pub fn move_orphan_archives(
+    root: &Path,
+    download_directory: &Path,
+    selected: &[OrphanArchive],
+) -> Result<OrphanMoveSummary, String> {
+    if has_pending_conversion_recovery(root)? {
+        return Err(
+            "未解決の変換回復情報があるため移動できません。先に復旧してください。".to_string(),
+        );
+    }
+    let downloads = fs::canonicalize(download_directory)
+        .map_err(|error| format!("ダウンロードフォルダを確認できませんでした: {error}"))?;
+    if !downloads.is_dir() {
+        return Err("ダウンロードフォルダがディレクトリではありません。".to_string());
+    }
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|error| format!("リポジトリを確認できませんでした: {error}"))?;
+    if downloads.starts_with(&canonical_root) {
+        return Err("リポジトリ内のダウンロードフォルダには移動できません。".to_string());
+    }
+    let current: HashMap<_, _> = list_orphan_archives(root)?
+        .into_iter()
+        .map(|item| (item.relative_path.clone(), item))
+        .collect();
+    let mut summary = OrphanMoveSummary {
+        moved: 0,
+        failures: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    for item in selected
+        .iter()
+        .filter(|item| seen.insert(&item.relative_path))
+    {
+        match move_orphan_archive(root, &downloads, item, &current) {
+            Ok(()) => summary.moved += 1,
+            Err(error) => summary
+                .failures
+                .push(format!("{}: {error}", item.relative_path)),
+        }
+    }
+    Ok(summary)
+}
+
+fn move_orphan_archive(
+    root: &Path,
+    downloads: &Path,
+    item: &OrphanArchive,
+    current: &HashMap<String, OrphanArchive>,
+) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let source = checked_orphan_path(root, item, current)?;
+    let filename = source.file_name().ok_or("ファイル名が不正です。")?;
+    let destination = downloads.join(filename);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => {
+            return Err(
+                "ダウンロードフォルダに同名ファイルがあるため、上書きせず中止しました。"
+                    .to_string(),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("ダウンロード先を確認できませんでした: {error}")),
+    }
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&source)
+        .map_err(|error| format!("元ファイルを開けませんでした: {error}"))?;
+    if orphan_identity(
+        &input
+            .metadata()
+            .map_err(|error| format!("元ファイルを確認できませんでした: {error}"))?,
+    ) != item.identity
+    {
+        return Err("確認後にファイルが変更されました。再確認してください。".to_string());
+    }
+    let (temporary, mut output) = loop {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = downloads.join(format!(
+            ".fairy-orphan-{}-{sequence}.part",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "ダウンロード用一時ファイルを作成できませんでした: {error}"
+                ))
+            }
+        }
+    };
+    let copy_result = (|| {
+        std::io::copy(&mut input, &mut output)
+            .and_then(|_| output.sync_all())
+            .map_err(|error| format!("ダウンロードフォルダへコピーできませんでした: {error}"))?;
+        if orphan_identity(
+            &input
+                .metadata()
+                .map_err(|error| format!("元ファイルを確認できませんでした: {error}"))?,
+        ) != item.identity
+        {
+            return Err("コピー中に元ファイルが変更されました。".to_string());
+        }
+        checked_orphan_path(root, item, current)?;
+        fs::hard_link(&temporary, &destination).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "ダウンロードフォルダに同名ファイルがあるため、上書きせず中止しました。".to_string()
+            } else {
+                format!("ダウンロードフォルダへ配置できませんでした: {error}")
+            }
+        })?;
+        Ok(())
+    })();
+    drop(output);
+    if let Err(error) = copy_result {
+        let cleanup = cleanup_file_note(&temporary, "ダウンロード用一時ファイル");
+        return Err(format!("{error}{cleanup}"));
+    }
+    if let Err(error) = fs::remove_file(&temporary) {
+        return Err(format!("コピーは {} に作成されましたが、一時ファイルを削除できませんでした: {error}。元ファイルは残っています。", destination.display()));
+    }
+    if let Err(error) = fs::File::open(downloads).and_then(|directory| directory.sync_all()) {
+        return Err(format!("コピーは {} に作成されましたが、保存先を確定できませんでした: {error}。元ファイルは残っています。", destination.display()));
+    }
+    if let Err(error) = checked_orphan_path(root, item, current) {
+        return Err(format!(
+            "コピーは {} に作成されましたが、{error} 元ファイルは削除していません。",
+            destination.display()
+        ));
+    }
+    fs::remove_file(&source).map_err(|error| {
+        format!(
+            "コピーは {} に作成されましたが、元ファイルを削除できませんでした: {error}",
+            destination.display()
+        )
+    })?;
+    Ok(())
 }
 
 // 読み込み時の検証。問題があってもリポジトリは開き、内容と対処方法を警告として返す。
@@ -233,6 +653,29 @@ pub fn verify(root: &Path) -> Result<VerificationReport, String> {
     report
         .warnings
         .extend(describe_missing("サムネイル", &missing_thumbnails));
+    match list_orphan_archives(root) {
+        Ok(orphans) if !orphans.is_empty() => {
+            let samples = orphans
+                .iter()
+                .take(MAX_REPORTED_FILES)
+                .map(|item| item.relative_path.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            let more = if orphans.len() > MAX_REPORTED_FILES {
+                " ほか"
+            } else {
+                ""
+            };
+            report.warnings.push(format!(
+                "未登録のアーカイブファイルが{}件見つかりました（{samples}{more}）。内容を確認してから削除できます。",
+                orphans.len()
+            ));
+        }
+        Err(error) => report
+            .warnings
+            .push(format!("未登録ファイルを確認できませんでした: {error}")),
+        _ => {}
+    }
     Ok(report)
 }
 
@@ -1011,6 +1454,206 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("archives/ab/book.cbz"));
         assert!(warnings[1].contains("thumbnails/ab/x.webp"));
+    }
+
+    #[test]
+    fn reports_orphans_and_deletes_only_selected_unchanged_files() {
+        let repo = repository_with_archive();
+        let root = repo.path();
+        fs::write(root.join("archives/ab/first.zip"), b"first").unwrap();
+        fs::write(root.join("archives/ab/second.zip"), b"second").unwrap();
+
+        let warnings = repository::open(root).unwrap().warnings;
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("未登録のアーカイブファイルが2件")));
+        let listed = super::list_orphan_archives(root).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].relative_path, "archives/ab/first.zip");
+        fs::write(root.join("archives/ab/second.zip"), b"changed").unwrap();
+        let result = super::delete_orphan_archives(root, &listed).unwrap();
+        assert_eq!(result.deleted, 1);
+        assert_eq!(result.failures.len(), 1);
+        assert!(!root.join("archives/ab/first.zip").exists());
+        assert!(root.join("archives/ab/second.zip").exists());
+        assert!(root.join("archives/ab/book.cbz").exists());
+    }
+
+    #[test]
+    fn moves_selected_orphans_without_overwriting_existing_downloads() {
+        let repo = repository_with_archive();
+        let downloads = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::write(root.join("archives/ab/move.zip"), b"move").unwrap();
+        fs::write(root.join("archives/ab/collision.zip"), b"original").unwrap();
+        fs::write(root.join("archives/ab/keep.zip"), b"keep").unwrap();
+        fs::write(downloads.path().join("collision.zip"), b"existing").unwrap();
+
+        let listed = super::list_orphan_archives(root).unwrap();
+        let selected: Vec<_> = listed
+            .into_iter()
+            .filter(|item| !item.relative_path.ends_with("keep.zip"))
+            .collect();
+        let result = super::move_orphan_archives(root, downloads.path(), &selected).unwrap();
+        assert_eq!(result.moved, 1);
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.failures[0].contains("同名ファイル"));
+        assert_eq!(
+            fs::read(downloads.path().join("move.zip")).unwrap(),
+            b"move"
+        );
+        assert!(!root.join("archives/ab/move.zip").exists());
+        assert_eq!(
+            fs::read(downloads.path().join("collision.zip")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            fs::read(root.join("archives/ab/collision.zip")).unwrap(),
+            b"original"
+        );
+        assert!(root.join("archives/ab/keep.zip").exists());
+        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn orphan_move_rejects_stale_registered_or_recovery_files() {
+        let repo = repository_with_archive();
+        let downloads = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::write(root.join("archives/ab/stale.zip"), b"stale").unwrap();
+        let listed = super::list_orphan_archives(root).unwrap();
+        fs::write(root.join("archives/ab/stale.zip"), b"changed").unwrap();
+        let result = super::move_orphan_archives(root, downloads.path(), &listed).unwrap();
+        assert_eq!(result.moved, 0);
+        assert_eq!(result.failures.len(), 1);
+        assert!(root.join("archives/ab/stale.zip").exists());
+
+        let listed = super::list_orphan_archives(root).unwrap();
+        Connection::open(root.join("database/library.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO archives (archive_id, original_filename, relative_path, format, file_size, imported_at)
+                 VALUES (?1, 'stale.zip', 'archives/ab/stale.zip', 'zip', 7, '2026')",
+                ["cd".repeat(32)],
+            )
+            .unwrap();
+        let result = super::move_orphan_archives(root, downloads.path(), &listed).unwrap();
+        assert_eq!(result.moved, 0);
+        assert_eq!(result.failures.len(), 1);
+        let recovery = root.join("database/.conversion-recovery");
+        fs::create_dir_all(&recovery).unwrap();
+        fs::write(recovery.join("pending.json"), b"{}").unwrap();
+        assert!(super::move_orphan_archives(root, downloads.path(), &listed).is_err());
+        assert!(root.join("archives/ab/stale.zip").exists());
+        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn orphan_move_rejects_downloads_inside_repository() {
+        let repo = repository_with_archive();
+        fs::write(repo.path().join("archives/ab/keep.zip"), b"keep").unwrap();
+        let listed = super::list_orphan_archives(repo.path()).unwrap();
+        let result =
+            super::move_orphan_archives(repo.path(), &repo.path().join("archives/ab"), &listed);
+        assert!(result.is_err());
+        assert!(repo.path().join("archives/ab/keep.zip").exists());
+    }
+
+    #[test]
+    fn protects_newly_registered_and_recovery_files() {
+        let repo = repository_with_archive();
+        let root = repo.path();
+        fs::write(root.join("archives/ab/orphan.zip"), b"orphan").unwrap();
+        let listed = super::list_orphan_archives(root).unwrap();
+
+        let recovery = root.join("database/.conversion-recovery");
+        fs::create_dir_all(&recovery).unwrap();
+        fs::write(recovery.join("pending.json"), b"{}").unwrap();
+        fs::create_dir_all(root.join("archives/.staging")).unwrap();
+        fs::write(
+            root.join("archives/.staging/pending.convert.part"),
+            b"pending",
+        )
+        .unwrap();
+        assert!(verify(root)
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("変換回復")));
+        assert!(root.join("archives/.staging/pending.convert.part").exists());
+        assert!(super::delete_orphan_archives(root, &listed).is_err());
+        fs::remove_file(recovery.join("pending.json")).unwrap();
+
+        Connection::open(root.join("database/library.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO archives (archive_id, original_filename, relative_path, format, file_size, imported_at)
+                 VALUES (?1, 'orphan.zip', 'archives/ab/orphan.zip', 'zip', 6, '2026')",
+                ["cd".repeat(32)],
+            )
+            .unwrap();
+        let result = super::delete_orphan_archives(root, &listed).unwrap();
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.failures.len(), 1);
+        assert!(root.join("archives/ab/orphan.zip").exists());
+    }
+
+    #[test]
+    fn skips_symlinks_and_protects_canonical_db_references() {
+        use std::os::unix::fs::symlink;
+        let repo = repository_with_archive();
+        let root = repo.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("outside.zip"), b"outside").unwrap();
+        symlink(
+            outside.path().join("outside.zip"),
+            root.join("archives/ab/outside.zip"),
+        )
+        .unwrap();
+        fs::write(root.join("archives/ab/target.zip"), b"target").unwrap();
+        symlink("target.zip", root.join("archives/ab/alias.zip")).unwrap();
+        Connection::open(root.join("database/library.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO archives (archive_id, original_filename, relative_path, format, file_size, imported_at)
+                 VALUES (?1, 'alias.zip', 'archives/ab/alias.zip', 'zip', 6, '2026')",
+                ["cd".repeat(32)],
+            )
+            .unwrap();
+        assert!(super::list_orphan_archives(root).unwrap().is_empty());
+        assert!(outside.path().join("outside.zip").exists());
+        fs::remove_dir_all(root.join("archives/ab")).unwrap();
+        symlink(outside.path(), root.join("archives/ab")).unwrap();
+        assert!(super::list_orphan_archives(root).is_err());
+        assert!(outside.path().join("outside.zip").exists());
+    }
+
+    #[test]
+    fn staging_cleanup_preserves_recovery_files_and_external_directories() {
+        use std::os::unix::fs::symlink;
+        let repo = repository_with_archive();
+        let root = repo.path();
+        let staging = root.join("archives/.staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("a.unmanage.part"), b"original").unwrap();
+        fs::write(staging.join("a.package.1.backup"), b"backup").unwrap();
+        fs::write(staging.join("temporary.part"), b"temporary").unwrap();
+        fs::create_dir(staging.join("unknown")).unwrap();
+        fs::write(staging.join("unknown/data"), b"keep").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("external.part"), b"external").unwrap();
+        symlink(outside.path(), root.join("thumbnails/.staging")).unwrap();
+
+        let report = verify(root).unwrap();
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("保護")));
+        assert!(staging.join("a.unmanage.part").exists());
+        assert!(staging.join("a.package.1.backup").exists());
+        assert!(!staging.join("temporary.part").exists());
+        assert!(staging.join("unknown/data").exists());
+        assert!(outside.path().join("external.part").exists());
     }
 
     #[test]

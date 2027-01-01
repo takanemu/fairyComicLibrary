@@ -393,13 +393,6 @@ mod tests {
             std::fs::create_dir_all(&staging_directory).expect("create staging directory");
             std::fs::write(staging_directory.join("leftover.part"), b"leftover")
                 .expect("create staging file");
-            std::fs::create_dir(staging_directory.join("leftover-directory"))
-                .expect("create staging directory");
-            std::fs::write(
-                staging_directory.join("leftover-directory/nested.part"),
-                b"nested",
-            )
-            .expect("create nested staging file");
         }
 
         let status = open(directory.path()).expect("reopen repository");

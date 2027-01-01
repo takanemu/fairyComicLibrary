@@ -218,6 +218,27 @@ export type UnmanageSummary = {
 export const unmanageArchives = (archiveIds: string[]) =>
   invoke<UnmanageSummary>("unmanage_archives", { archiveIds });
 
+export type OrphanArchive = {
+  relativePath: string;
+  fileSize: number;
+  identity: string;
+};
+
+export const listOrphanArchives = () =>
+  invoke<OrphanArchive[]>("list_orphan_archives");
+
+export const deleteOrphanArchives = (expectedRepository: string, selected: OrphanArchive[]) =>
+  invoke<{ deleted: number; failures: string[] }>("delete_orphan_archives", {
+    expectedRepository,
+    selected,
+  });
+
+export const moveOrphanArchives = (expectedRepository: string, selected: OrphanArchive[]) =>
+  invoke<{ moved: number; failures: string[] }>("move_orphan_archives", {
+    expectedRepository,
+    selected,
+  });
+
 // サムネイルは長期キャッシュされるため、再作成したIDにはクエリで版を付けて取り直させる。
 const thumbnailRevisions = new Map<string, number>();
 let thumbnailEpoch = 0;

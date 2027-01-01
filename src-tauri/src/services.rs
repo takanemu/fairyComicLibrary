@@ -288,6 +288,33 @@ impl LibraryService {
         maintenance::unmanage_archives(&self.repository_root, download_directory, archive_ids)
     }
 
+    pub fn list_orphan_archives(&self) -> Result<Vec<maintenance::OrphanArchive>, String> {
+        maintenance::list_orphan_archives(&self.repository_root)
+    }
+
+    pub fn delete_orphan_archives(
+        &self,
+        expected_repository: &Path,
+        selected: &[maintenance::OrphanArchive],
+    ) -> Result<maintenance::OrphanDeletionSummary, String> {
+        if self.repository_root != expected_repository {
+            return Err("リポジトリが変更されました。一覧を開き直してください。".to_string());
+        }
+        maintenance::delete_orphan_archives(&self.repository_root, selected)
+    }
+
+    pub fn move_orphan_archives(
+        &self,
+        expected_repository: &Path,
+        download_directory: &Path,
+        selected: &[maintenance::OrphanArchive],
+    ) -> Result<maintenance::OrphanMoveSummary, String> {
+        if self.repository_root != expected_repository {
+            return Err("リポジトリが変更されました。一覧を開き直してください。".to_string());
+        }
+        maintenance::move_orphan_archives(&self.repository_root, download_directory, selected)
+    }
+
     pub fn regenerate_thumbnail(
         &self,
         archive_id: &str,

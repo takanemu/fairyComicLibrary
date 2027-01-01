@@ -425,6 +425,46 @@ pub async fn unmanage_archives(
     .await
 }
 
+#[tauri::command]
+pub async fn list_orphan_archives(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::maintenance::OrphanArchive>, String> {
+    with_exclusive_repository(&state, |service| service.list_orphan_archives()).await
+}
+
+#[tauri::command]
+pub async fn delete_orphan_archives(
+    expected_repository: String,
+    selected: Vec<crate::maintenance::OrphanArchive>,
+    state: State<'_, AppState>,
+) -> Result<crate::maintenance::OrphanDeletionSummary, String> {
+    with_exclusive_repository(&state, move |service| {
+        service.delete_orphan_archives(&PathBuf::from(expected_repository), &selected)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn move_orphan_archives(
+    expected_repository: String,
+    selected: Vec<crate::maintenance::OrphanArchive>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::maintenance::OrphanMoveSummary, String> {
+    let download_directory = app
+        .path()
+        .download_dir()
+        .map_err(|error| format!("ダウンロードフォルダを取得できませんでした: {error}"))?;
+    with_exclusive_repository(&state, move |service| {
+        service.move_orphan_archives(
+            &PathBuf::from(expected_repository),
+            &download_directory,
+            &selected,
+        )
+    })
+    .await
+}
+
 async fn with_exclusive_repository<T: Send + 'static>(
     state: &State<'_, AppState>,
     work: impl FnOnce(LibraryService) -> Result<T, String> + Send + 'static,
