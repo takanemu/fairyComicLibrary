@@ -384,6 +384,39 @@ mod tests {
     }
 
     #[test]
+    fn startup_verification_removes_staging_debris() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        open(directory.path()).expect("initialize repository");
+
+        for relative_directory in ["archives/.staging", "thumbnails/.staging"] {
+            let staging_directory = directory.path().join(relative_directory);
+            std::fs::create_dir_all(&staging_directory).expect("create staging directory");
+            std::fs::write(staging_directory.join("leftover.part"), b"leftover")
+                .expect("create staging file");
+            std::fs::create_dir(staging_directory.join("leftover-directory"))
+                .expect("create staging directory");
+            std::fs::write(
+                staging_directory.join("leftover-directory/nested.part"),
+                b"nested",
+            )
+            .expect("create nested staging file");
+        }
+
+        let status = open(directory.path()).expect("reopen repository");
+        assert!(status.warnings.is_empty());
+        for relative_directory in ["archives/.staging", "thumbnails/.staging"] {
+            let staging_directory = directory.path().join(relative_directory);
+            assert!(staging_directory.is_dir());
+            assert_eq!(
+                std::fs::read_dir(staging_directory)
+                    .expect("read staging directory")
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn refuses_to_initialize_non_empty_unmanaged_directory() {
         let directory = tempfile::tempdir().expect("temporary directory");
         std::fs::write(directory.path().join("keep.txt"), "existing data")

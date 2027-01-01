@@ -136,11 +136,63 @@ pub(crate) fn preflight(root: &Path, cancel: &std::sync::atomic::AtomicBool) -> 
     Ok(())
 }
 
+fn cleanup_staging_debris(root: &Path, report: &mut VerificationReport) {
+    for relative_directory in ["archives/.staging", "thumbnails/.staging"] {
+        let staging_directory = root.join(relative_directory);
+        let entries = match fs::read_dir(&staging_directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                report.warnings.push(format!(
+                    "起動時に一時退避先 {relative_directory} を確認できませんでした: {error}"
+                ));
+                continue;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.warnings.push(format!(
+                        "起動時に一時退避先 {relative_directory} の項目を確認できませんでした: {error}"
+                    ));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report.warnings.push(format!(
+                        "起動時に一時ファイル {} の状態を確認できませんでした: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let removed = if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if let Err(error) = removed {
+                report.warnings.push(format!(
+                    "起動時に一時ファイル {} を削除できませんでした: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
 // 読み込み時の検証。問題があってもリポジトリは開き、内容と対処方法を警告として返す。
 pub fn verify(root: &Path) -> Result<VerificationReport, String> {
     let connection = Connection::open(root.join(DATABASE))
         .map_err(|error| format!("SQLiteデータベースを開けませんでした: {error}"))?;
     let mut report = VerificationReport::default();
+
+    cleanup_staging_debris(root, &mut report);
 
     let integrity: String = connection
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
