@@ -273,11 +273,22 @@ impl LibraryService {
             .await
     }
 
+    pub fn plan_backup(
+        &self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(maintenance::BackupProgress),
+    ) -> Result<maintenance::BackupPlan, String> {
+        maintenance::plan_backup(&self.repository_root, destination, cancel, progress)
+    }
+
     pub fn backup_repository(
         &self,
         destination: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(maintenance::BackupProgress),
     ) -> Result<maintenance::BackupSummary, String> {
-        maintenance::backup(&self.repository_root, destination)
+        maintenance::backup(&self.repository_root, destination, cancel, progress)
     }
 
     pub fn unmanage_archives(

@@ -32,6 +32,7 @@ pub struct AppState {
     repository_open_lock: AsyncMutex<()>,
     repository_cancel: Arc<AtomicBool>,
     convert_cancel: Arc<AtomicBool>,
+    backup_cancel: Arc<AtomicBool>,
     sync_generation: Arc<AtomicU64>,
     sync_repository: Mutex<Option<std::path::PathBuf>>,
 }
@@ -49,6 +50,7 @@ pub fn run() {
             repository_open_lock: AsyncMutex::new(()),
             repository_cancel: Arc::new(AtomicBool::new(false)),
             convert_cancel: Arc::new(AtomicBool::new(false)),
+            backup_cancel: Arc::new(AtomicBool::new(false)),
             sync_generation: Arc::new(AtomicU64::new(0)),
             sync_repository: Mutex::new(None),
         })
@@ -85,7 +87,9 @@ pub fn run() {
             commands::add_tag_to_archives,
             commands::remove_tag,
             commands::remove_tag_from_archives,
+            commands::plan_backup,
             commands::backup_repository,
+            commands::cancel_backup,
             commands::unmanage_archives,
             commands::list_orphan_archives,
             commands::delete_orphan_archives,

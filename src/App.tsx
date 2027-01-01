@@ -11,6 +11,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import importButtonIcon from "./assets/book-import.png";
 import { ConvertResult } from "./components/library/ConvertDialog";
+import { BackupDialog, BackupProgress } from "./components/library/BackupDialog";
 import { LibraryView } from "./components/library/LibraryView";
 import { OrphanArchivesDialog } from "./components/library/OrphanArchivesDialog";
 import { TagTree } from "./components/library/TagTree";
@@ -210,6 +211,10 @@ function App() {
   const [importItem, setImportItem] = useState<{ name: string; index: number; total: number } | null>(null);
   const [isCancellingImport, setIsCancellingImport] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
+  const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
+  const [isCancellingBackup, setIsCancellingBackup] = useState(false);
+  const backingUpRef = useRef(false);
+  const closeAfterBackupRef = useRef(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
   const [showOrphans, setShowOrphans] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -428,26 +433,72 @@ function App() {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "バックアップ先（空のディレクトリ）を選択",
+        title: "バックアップ先（空のディレクトリ、または以前のバックアップ）を選択",
       });
       if (typeof selected !== "string") {
         return;
       }
+      backingUpRef.current = true;
+      setBackupProgress(null);
+      setIsCancellingBackup(false);
       setIsBackingUp(true);
-      const summary = await invoke<{ archiveCount: number; fileCount: number }>(
-        "backup_repository",
-        { destination: selected },
-      );
+      const onProgress = new Channel<BackupProgress>();
+      onProgress.onmessage = setBackupProgress;
+      const plan = await invoke<{
+        incremental: boolean;
+        copyCount: number;
+        deleteCount: number;
+      } | null>("plan_backup", { destination: selected, onProgress });
+      if (!plan) {
+        void notify("バックアップを中断しました", "バックアップ先は変更していません");
+        return;
+      }
+      if (
+        plan.incremental &&
+        !(await ask(
+          `${selected} を現在のライブラリに同期します。\n` +
+            `コピー: ${plan.copyCount}ファイル\n削除: ${plan.deleteCount}ファイル（元に戻せません）`,
+          { title: "差分バックアップ", kind: "warning" },
+        ))
+      ) {
+        return;
+      }
+      const summary = await invoke<{
+        archiveCount: number;
+        fileCount: number;
+        deletedCount: number;
+      } | null>("backup_repository", { destination: selected, onProgress });
+      if (!summary) {
+        void notify(
+          "バックアップを中断しました",
+          plan.incremental ? "同じ場所を選ぶと、もう一度同期できます" : "作成途中の内容は削除しました",
+        );
+        return;
+      }
       void notify(
         "バックアップが完了しました",
-        `${summary.archiveCount}件のアーカイブをコピーしました`,
+        `${summary.archiveCount}件（コピー ${summary.fileCount}ファイル、削除 ${summary.deletedCount}ファイル）`,
       );
     } catch (reason) {
       setError(`バックアップできませんでした: ${String(reason)}`);
     } finally {
+      backingUpRef.current = false;
       setIsBackingUp(false);
+      if (closeAfterBackupRef.current) {
+        void getCurrentWindow().destroy();
+      }
     }
   }
+
+  const cancelBackup = useCallback(async () => {
+    setIsCancellingBackup(true);
+    try {
+      await invoke("cancel_backup");
+    } catch (reason) {
+      setIsCancellingBackup(false);
+      setError(`中断を要求できませんでした: ${String(reason)}`);
+    }
+  }, []);
 
   const handleConvertingChange = useCallback((busy: boolean) => {
     convertingRef.current = busy;
@@ -514,6 +565,22 @@ function App() {
           }
           return;
         }
+        if (backingUpRef.current) {
+          event.preventDefault();
+          const confirmed = await ask("バックアップを中断して終了しますか？", {
+            title: "バックアップ中です",
+            kind: "warning",
+          });
+          if (confirmed) {
+            if (!backingUpRef.current) {
+              await getCurrentWindow().destroy();
+              return;
+            }
+            closeAfterBackupRef.current = true;
+            await cancelBackup();
+          }
+          return;
+        }
         if (!convertingRef.current) {
           return;
         }
@@ -539,7 +606,7 @@ function App() {
       isMounted = false;
       unlisten?.();
     };
-  }, [cancelImport]);
+  }, [cancelImport, cancelBackup]);
 
   const bumpVersion = useCallback(() => setVersion((current) => current + 1), []);
   const changeRevisionRef = useRef<number | null>(null);
@@ -733,7 +800,7 @@ function App() {
     query.search !== null || tagIds.length > 0 || view === "favorites";
 
   const importPaths = useCallback(async (paths: string[]) => {
-    if (importingRef.current || convertingRef.current || paths.length === 0) {
+    if (importingRef.current || convertingRef.current || backingUpRef.current || paths.length === 0) {
       return;
     }
     importingRef.current = true;
@@ -852,7 +919,10 @@ function App() {
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setIsDragging(
-            canImportRef.current && !importingRef.current && !convertingRef.current,
+            canImportRef.current &&
+              !importingRef.current &&
+              !convertingRef.current &&
+              !backingUpRef.current,
           );
         } else if (payload.type === "leave") {
           setIsDragging(false);
@@ -1446,6 +1516,13 @@ function App() {
           repositoryPath={repository.path}
           onClose={() => setShowOrphans(false)}
           onRefresh={refreshOrphanWarning}
+        />
+      )}
+      {isBackingUp && (
+        <BackupDialog
+          cancelling={isCancellingBackup}
+          onCancel={() => void cancelBackup()}
+          progress={backupProgress}
         />
       )}
       {isImporting && (

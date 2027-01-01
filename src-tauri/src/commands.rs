@@ -396,17 +396,62 @@ pub fn remove_tag_from_archives(
     )
 }
 
+// 中断された場合は None を返す。
+#[tauri::command]
+pub async fn plan_backup(
+    destination: String,
+    state: State<'_, AppState>,
+    on_progress: tauri::ipc::Channel<crate::maintenance::BackupProgress>,
+) -> Result<Option<crate::maintenance::BackupPlan>, String> {
+    // 中断フラグは一連のバックアップの開始時にだけ戻す。
+    state
+        .backup_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let cancel = state.backup_cancel.clone();
+    let _import_guard = state.import_lock.lock().await;
+    let service = tokio::task::block_in_place(|| repository_service(&state, true))?;
+    let result = tokio::task::spawn_blocking(move || {
+        service.plan_backup(&PathBuf::from(destination), &cancel, &mut |progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await
+    .map_err(|error| format!("バックアップ内容の確認に失敗しました: {error}"))?;
+    unless_cancelled(result)
+}
+
 #[tauri::command]
 pub async fn backup_repository(
     destination: String,
     state: State<'_, AppState>,
-) -> Result<crate::maintenance::BackupSummary, String> {
+    on_progress: tauri::ipc::Channel<crate::maintenance::BackupProgress>,
+) -> Result<Option<crate::maintenance::BackupSummary>, String> {
     // インポートと同時に走らせると、ファイルとDBの対応が崩れた状態でコピーしかねない。
     let _import_guard = state.import_lock.lock().await;
+    let cancel = state.backup_cancel.clone();
     let service = tokio::task::block_in_place(|| repository_service(&state, true))?;
-    tokio::task::spawn_blocking(move || service.backup_repository(&PathBuf::from(destination)))
-        .await
-        .map_err(|error| format!("バックアップ処理に失敗しました: {error}"))?
+    let result = tokio::task::spawn_blocking(move || {
+        service.backup_repository(&PathBuf::from(destination), &cancel, &mut |progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await
+    .map_err(|error| format!("バックアップ処理に失敗しました: {error}"))?;
+    unless_cancelled(result)
+}
+
+#[tauri::command]
+pub fn cancel_backup(state: State<'_, AppState>) {
+    state
+        .backup_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn unless_cancelled<T>(result: Result<T, String>) -> Result<Option<T>, String> {
+    match result {
+        Err(error) if error == crate::maintenance::BACKUP_CANCELLED => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 #[tauri::command]

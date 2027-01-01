@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 const MAX_REPORTED_FILES: usize = 5;
@@ -46,6 +48,15 @@ pub struct BackupSummary {
     pub destination: String,
     pub archive_count: u64,
     pub file_count: u64,
+    pub deleted_count: u64,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPlan {
+    pub incremental: bool,
+    pub copy_count: u64,
+    pub delete_count: u64,
 }
 
 pub(crate) fn is_safe_relative(path: &str) -> bool {
@@ -1275,7 +1286,12 @@ fn is_inside(path: &Path, parent: &Path) -> bool {
     path.starts_with(parent)
 }
 
-fn copy_tree(source: &Path, destination: &Path, copied: &mut u64) -> Result<(), String> {
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    copied: &mut u64,
+    reporter: &mut Reporter,
+) -> Result<(), String> {
     fs::create_dir_all(destination)
         .map_err(|error| format!("{} を作成できませんでした: {error}", destination.display()))?;
     let entries = fs::read_dir(source)
@@ -1293,33 +1309,462 @@ fn copy_tree(source: &Path, destination: &Path, copied: &mut u64) -> Result<(), 
             .file_type()
             .map_err(|error| format!("ファイル種別を確認できませんでした: {error}"))?;
         if file_type.is_dir() {
-            copy_tree(&entry.path(), &target, copied)?;
+            copy_tree(&entry.path(), &target, copied, reporter)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), &target).map_err(|error| {
-                format!(
-                    "{} をコピーできませんでした: {error}",
-                    entry.path().display()
-                )
-            })?;
+            copy_file(&entry.path(), &target, reporter)?;
             *copied += 1;
         }
     }
     Ok(())
 }
 
-// リポジトリ全体を、そのまま別PCで開ける自己完結した形でコピーする。
-// 呼び出し側でインポートを止めた状態で呼ぶこと。
-pub fn backup(root: &Path, destination: &Path) -> Result<BackupSummary, String> {
+pub(crate) const BACKUP_CANCELLED: &str = "バックアップを中断しました。";
+const SYNC_PART: &str = ".backup-sync.part";
+const SYNC_DATABASE: &str = "database/library.sqlite3.sync";
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupProgress {
+    pub phase: &'static str,
+    pub done_files: u64,
+    pub total_files: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub current_name: Option<String>,
+    pub cancellable: bool,
+}
+
+struct Reporter<'a> {
+    cancel: &'a AtomicBool,
+    send: &'a mut dyn FnMut(BackupProgress),
+    current: BackupProgress,
+    sent_at: Instant,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(cancel: &'a AtomicBool, send: &'a mut dyn FnMut(BackupProgress)) -> Self {
+        Self {
+            cancel,
+            send,
+            current: BackupProgress::default(),
+            sent_at: Instant::now(),
+        }
+    }
+
+    fn phase(&mut self, phase: &'static str, total_files: u64, total_bytes: u64) {
+        self.current = BackupProgress {
+            phase,
+            total_files,
+            total_bytes,
+            cancellable: true,
+            ..BackupProgress::default()
+        };
+        self.flush();
+    }
+
+    // 以降は中断すると不整合が残るため、中断ボタンを無効にする。
+    fn commit(&mut self, phase: &'static str, total_files: u64) {
+        self.phase(phase, total_files, 0);
+        self.current.cancellable = false;
+        self.flush();
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            Err(BACKUP_CANCELLED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn start_file(&mut self, path: &Path) {
+        self.current.current_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.update();
+    }
+
+    fn finish_file(&mut self) {
+        self.current.done_files += 1;
+        self.update();
+    }
+
+    fn add_bytes(&mut self, bytes: u64) {
+        self.current.done_bytes += bytes;
+        self.update();
+    }
+
+    fn update(&mut self) {
+        if self.sent_at.elapsed() >= Duration::from_millis(100) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        (self.send)(self.current.clone());
+        self.sent_at = Instant::now();
+    }
+}
+
+// 大きなファイルの途中でも中断と進捗表示ができるように、区切ってコピーする。
+fn copy_file(source: &Path, target: &Path, reporter: &mut Reporter) -> Result<(), String> {
+    let copy_error = |error| format!("{} をコピーできませんでした: {error}", source.display());
+    let mut input = fs::File::open(source).map_err(copy_error)?;
+    let permissions = input.metadata().map_err(copy_error)?.permissions();
+    let mut output = fs::File::create(target).map_err(copy_error)?;
+    reporter.start_file(source);
+    loop {
+        reporter.check()?;
+        let copied = std::io::copy(&mut (&mut input).take(8 * 1024 * 1024), &mut output)
+            .map_err(copy_error)?;
+        if copied == 0 {
+            break;
+        }
+        reporter.add_bytes(copied);
+    }
+    output.set_permissions(permissions).map_err(copy_error)?;
+    reporter.finish_file();
+    Ok(())
+}
+
+struct SyncPlan {
+    copies: Vec<PathBuf>,
+    deletions: Vec<PathBuf>,
+}
+
+fn list_files(
+    root: &Path,
+    relative: &Path,
+    reject_links: bool,
+    files: &mut HashMap<PathBuf, u64>,
+) -> Result<(), String> {
+    let directory = root.join(relative);
+    let read_error = |error| format!("{} を読み取れませんでした: {error}", directory.display());
+    for entry in fs::read_dir(&directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        if entry.file_name() == ".staging" {
+            continue;
+        }
+        let path = relative.join(entry.file_name());
+        let file_type = entry.file_type().map_err(read_error)?;
+        if file_type.is_dir() {
+            list_files(root, &path, reject_links, files)?;
+        } else if file_type.is_file() {
+            files.insert(path, entry.metadata().map_err(read_error)?.len());
+        } else if reject_links {
+            return Err(format!(
+                "バックアップ先にリンクなどの通常ではない項目があります: {}",
+                root.join(path).display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_real(path: &Path, directory: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if (directory && metadata.is_dir()) || (!directory && metadata.is_file()) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "バックアップ先の {} が見つからないか、通常の形式ではありません。空のディレクトリを選択してください。",
+            path.display()
+        )),
+    }
+}
+
+type ArchiveIndex = (HashMap<PathBuf, String>, HashSet<String>, Vec<String>);
+
+// DBの内容を、(相対パス → ID) と (ID・変換前ID) の集合として読み取る。
+fn archive_index(connection: &Connection, with_converted: bool) -> rusqlite::Result<ArchiveIndex> {
+    let converted = if with_converted {
+        "converted_from"
+    } else {
+        "NULL"
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT archive_id, relative_path, {converted}, thumbnail_relative_path FROM archives"
+    ))?;
+    let mut paths = HashMap::new();
+    let mut ids = HashSet::new();
+    let mut references = Vec::new();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let relative: String = row.get(1)?;
+        references.push(relative.clone());
+        references.extend(row.get::<_, Option<String>>(3)?);
+        paths.insert(PathBuf::from(relative), id.clone());
+        ids.extend(row.get::<_, Option<String>>(2)?);
+        ids.insert(id);
+    }
+    Ok((paths, ids, references))
+}
+
+// 何も変更する前に、元が健全で、出力先が同じライブラリのバックアップであることを確かめる。
+fn plan_sync(root: &Path, destination: &Path, reporter: &mut Reporter) -> Result<SyncPlan, String> {
+    reporter.phase("checking", 0, 0);
+    for (relative, directory) in [
+        (MANIFEST, false),
+        ("database", true),
+        (DATABASE, false),
+        ("archives", true),
+        ("thumbnails", true),
+    ] {
+        require_real(&destination.join(relative), directory)?;
+    }
+    let read_manifest = |path: &Path| -> Result<serde_json::Value, String> {
+        fs::read(path.join(MANIFEST))
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+            .map_err(|error| format!("リポジトリ情報を読み取れませんでした: {error}"))
+    };
+    if read_manifest(root)? != read_manifest(destination)? {
+        return Err(
+            "バックアップ先のリポジトリ形式が異なります。空のディレクトリを選択してください。"
+                .to_string(),
+        );
+    }
+
+    let source = Connection::open(root.join(DATABASE))
+        .map_err(|error| format!("SQLiteデータベースを開けませんでした: {error}"))?;
+    let integrity: String = source
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("DBの整合性を確認できませんでした: {error}"))?;
+    if integrity != "ok" {
+        return Err(format!(
+            "元のDBが破損しているため、バックアップを変更せず中止しました: {integrity}"
+        ));
+    }
+    let (source_paths, source_ids, references) = archive_index(&source, true)
+        .map_err(|error| format!("アーカイブ情報を読み取れませんでした: {error}"))?;
+    for relative in &references {
+        reporter.check()?;
+        if !checked_file(root, relative)? {
+            return Err(format!(
+                "元のファイルが欠けているため、バックアップを変更せず中止しました: {relative}"
+            ));
+        }
+    }
+
+    // 読み書きで開くことで、残っている未完了のジャーナルを先に解決する。
+    let (previous_paths, _, _) = Connection::open_with_flags(
+        destination.join(DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| archive_index(&connection, false))
+    .map_err(|error| {
+        format!("バックアップ先のDBを読み取れません。空のディレクトリを選択してください: {error}")
+    })?;
+    let known = previous_paths
+        .values()
+        .filter(|id| source_ids.contains(*id))
+        .count();
+    if known * 2 < previous_paths.len() {
+        return Err(
+            "バックアップ先は別のライブラリのようです。内容を削除しないよう中止しました。"
+                .to_string(),
+        );
+    }
+
+    let mut plan = SyncPlan {
+        copies: Vec::new(),
+        deletions: Vec::new(),
+    };
+    for directory in ["archives", "thumbnails"] {
+        let mut current = HashMap::new();
+        list_files(root, Path::new(directory), false, &mut current)?;
+        let mut previous = HashMap::new();
+        list_files(destination, Path::new(directory), true, &mut previous)?;
+        for (path, size) in &current {
+            reporter.check()?;
+            let unchanged = previous.get(path) == Some(size)
+                && if directory == "thumbnails" {
+                    let read = |base: &Path| {
+                        fs::read(base.join(path)).map_err(|error| {
+                            format!("{} を読み取れませんでした: {error}", path.display())
+                        })
+                    };
+                    read(root)? == read(destination)?
+                } else {
+                    previous_paths
+                        .get(path)
+                        .is_none_or(|id| source_paths.get(path) == Some(id))
+                };
+            if !unchanged {
+                plan.copies.push(path.clone());
+            }
+        }
+        plan.deletions.extend(
+            previous
+                .into_keys()
+                .filter(|path| !current.contains_key(path)),
+        );
+    }
+    Ok(plan)
+}
+
+// 一時ファイルへ書き切ってから置き換え、途中で失敗しても壊れたファイルを残さない。
+fn copy_replacing(source: &Path, target: &Path, reporter: &mut Reporter) -> Result<(), String> {
+    let parent = target.parent().ok_or("コピー先が不正です。")?;
+    let temporary = parent.join(SYNC_PART);
+    let replace_error = |error| format!("{} をコピーできませんでした: {error}", source.display());
+    fs::create_dir_all(parent).map_err(replace_error)?;
+    let result = copy_file(source, &temporary, reporter).and_then(|_| {
+        fs::File::open(&temporary)
+            .and_then(|file| file.sync_all())
+            .and_then(|_| fs::rename(&temporary, target))
+            .map_err(replace_error)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn sync_backup(
+    root: &Path,
+    destination: &Path,
+    reporter: &mut Reporter,
+) -> Result<BackupSummary, String> {
+    let _guard = crate::repository::lock_repository(destination, true)?;
+    let plan = plan_sync(root, destination, reporter)?;
+
+    let snapshot = destination.join(SYNC_DATABASE);
+    if let Err(error) = fs::remove_file(&snapshot) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("以前の一時DBを削除できませんでした: {error}"));
+        }
+    }
+    reporter.phase("database", 0, 0);
+    let connection = Connection::open(root.join(DATABASE))
+        .map_err(|error| format!("SQLiteデータベースを開けませんでした: {error}"))?;
+    connection
+        .execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])
+        .map_err(|error| format!("DBのバックアップに失敗しました: {error}"))?;
+    let archive_count: u64 = connection
+        .query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0))
+        .map_err(|error| format!("アーカイブ数を確認できませんでした: {error}"))?;
+
+    let mut total_bytes = 0;
+    for path in &plan.copies {
+        total_bytes += fs::metadata(root.join(path))
+            .map_err(|error| format!("{} を確認できませんでした: {error}", path.display()))?
+            .len();
+    }
+    reporter.phase("copying", plan.copies.len() as u64, total_bytes);
+    let copied = plan
+        .copies
+        .iter()
+        .try_for_each(|path| copy_replacing(&root.join(path), &destination.join(path), reporter));
+    if let Err(error) = copied.and_then(|_| reporter.check()) {
+        let _ = fs::remove_file(&snapshot);
+        return Err(error);
+    }
+    reporter.commit("finalizing", 0);
+    fs::File::open(&snapshot)
+        .and_then(|file| file.sync_all())
+        .and_then(|_| fs::rename(&snapshot, destination.join(DATABASE)))
+        .map_err(|error| format!("バックアップのDBを更新できませんでした: {error}"))?;
+    // DBが新しいファイルを参照するようになってから、不要なファイルを削除する。
+    reporter.commit("deleting", plan.deletions.len() as u64);
+    for path in &plan.deletions {
+        reporter.start_file(path);
+        let target = destination.join(path);
+        // 中断で残った一時ファイルは、コピー時の置き換えで既に消えていることがある。
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "{} を削除できませんでした: {error}",
+                    target.display()
+                ))
+            }
+        }
+        if let Some(parent) = target.parent() {
+            // 空でない場合は失敗するため、他のファイルは巻き込まない。
+            if parent.parent() != Some(destination) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        reporter.finish_file();
+    }
+
+    Ok(BackupSummary {
+        destination: destination.to_string_lossy().into_owned(),
+        archive_count,
+        file_count: plan.copies.len() as u64,
+        deleted_count: plan.deletions.len() as u64,
+    })
+}
+
+fn existing_backup(root: &Path, destination: &Path) -> Result<Option<PathBuf>, String> {
+    if !destination.join(MANIFEST).exists() {
+        return Ok(None);
+    }
+    let destination = destination
+        .canonicalize()
+        .map_err(|error| format!("バックアップ先を確定できませんでした: {error}"))?;
+    if is_inside(&destination, root) || is_inside(root, &destination) {
+        return Err(
+            "バックアップ先にリポジトリの内側、またはリポジトリを含む場所は選べません。"
+                .to_string(),
+        );
+    }
+    Ok(Some(destination))
+}
+
+pub fn plan_backup(
+    root: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(BackupProgress),
+) -> Result<BackupPlan, String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("リポジトリの場所を確定できませんでした: {error}"))?;
+    let Some(destination) = existing_backup(&root, destination)? else {
+        return Ok(BackupPlan::default());
+    };
+    let _guard = crate::repository::lock_repository(&destination, true)?;
+    let plan = plan_sync(&root, &destination, &mut Reporter::new(cancel, progress))?;
+    Ok(BackupPlan {
+        incremental: true,
+        copy_count: plan.copies.len() as u64,
+        delete_count: plan.deletions.len() as u64,
+    })
+}
+
+// リポジトリ全体を、そのまま別PCで開ける自己完結した形でコピーする。
+// 以前のバックアップ先を指定した場合は、差分だけを同期する。
+// 呼び出し側でインポートを止めた状態で呼ぶこと。
+pub fn backup(
+    root: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(BackupProgress),
+) -> Result<BackupSummary, String> {
+    let mut reporter = Reporter::new(cancel, progress);
+    reporter.check()?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("リポジトリの場所を確定できませんでした: {error}"))?;
+    if let Some(destination) = existing_backup(&root, destination)? {
+        return sync_backup(&root, &destination, &mut reporter);
+    }
     if destination.exists() {
         let is_empty = fs::read_dir(destination)
             .map_err(|error| format!("バックアップ先を確認できませんでした: {error}"))?
             .next()
             .is_none();
         if !is_empty {
-            return Err("バックアップ先は空のディレクトリを選択してください。".to_string());
+            return Err(
+                "バックアップ先は空のディレクトリか、以前のバックアップを選択してください。"
+                    .to_string(),
+            );
         }
     }
     let created = !destination.exists();
@@ -1338,7 +1783,7 @@ pub fn backup(root: &Path, destination: &Path) -> Result<BackupSummary, String> 
         );
     }
 
-    let result = copy_repository(&root, &destination);
+    let result = copy_repository(&root, &destination, &mut reporter);
     if result.is_err() {
         // 不完全なバックアップを有効なリポジトリに見せないため、作成した内容を片付ける。
         if let Ok(entries) = fs::read_dir(&destination) {
@@ -1355,18 +1800,31 @@ pub fn backup(root: &Path, destination: &Path) -> Result<BackupSummary, String> 
     result
 }
 
-fn copy_repository(root: &Path, destination: &Path) -> Result<BackupSummary, String> {
+fn copy_repository(
+    root: &Path,
+    destination: &Path,
+    reporter: &mut Reporter,
+) -> Result<BackupSummary, String> {
+    reporter.phase("checking", 0, 0);
+    let mut files = HashMap::new();
+    for directory in ["archives", "thumbnails"] {
+        list_files(root, Path::new(directory), false, &mut files)?;
+    }
+    reporter.phase("copying", files.len() as u64, files.values().sum());
     let mut copied = 0;
     copy_tree(
         &root.join("archives"),
         &destination.join("archives"),
         &mut copied,
+        reporter,
     )?;
     copy_tree(
         &root.join("thumbnails"),
         &destination.join("thumbnails"),
         &mut copied,
+        reporter,
     )?;
+    reporter.phase("database", 0, 0);
 
     // 実行中のDBを単純コピーせず、SQLiteが一貫したスナップショットを書き出す。
     fs::create_dir_all(destination.join("database"))
@@ -1385,6 +1843,8 @@ fn copy_repository(root: &Path, destination: &Path) -> Result<BackupSummary, Str
         .map_err(|error| format!("アーカイブ数を確認できませんでした: {error}"))?;
 
     // 最後にリポジトリ情報を置き、途中で失敗したバックアップが有効なリポジトリに見えないようにする。
+    reporter.check()?;
+    reporter.commit("finalizing", 0);
     fs::copy(root.join(MANIFEST), destination.join(MANIFEST))
         .map_err(|error| format!("リポジトリ情報をコピーできませんでした: {error}"))?;
 
@@ -1392,15 +1852,47 @@ fn copy_repository(root: &Path, destination: &Path) -> Result<BackupSummary, Str
         destination: destination.to_string_lossy().into_owned(),
         archive_count,
         file_count: copied,
+        deleted_count: 0,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        backup, regenerate_missing_thumbnails, set_package_image, unmanage_archives, verify,
-    };
+    use super::{regenerate_missing_thumbnails, set_package_image, unmanage_archives, verify};
     use crate::repository;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn backup(
+        root: &std::path::Path,
+        destination: &std::path::Path,
+    ) -> Result<super::BackupSummary, String> {
+        super::backup(root, destination, &AtomicBool::new(false), &mut |_| {})
+    }
+
+    #[test]
+    fn cancelling_a_backup_keeps_the_previous_state() {
+        let repo = repository_with_archive();
+        let target = tempfile::tempdir().unwrap();
+        let destination = target.path().join("copy");
+        let cancel = AtomicBool::new(false);
+        let mut cancel_on_copy = |progress: super::BackupProgress| {
+            if progress.phase == "copying" {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let full = super::backup(repo.path(), &destination, &cancel, &mut cancel_on_copy);
+        assert_eq!(full, Err(super::BACKUP_CANCELLED.to_string()));
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+
+        backup(repo.path(), &destination).expect("backup");
+        fs::write(repo.path().join("archives/new.zip"), "new").unwrap();
+        cancel.store(false, Ordering::SeqCst);
+        let sync = super::backup(repo.path(), &destination, &cancel, &mut cancel_on_copy);
+        assert_eq!(sync, Err(super::BACKUP_CANCELLED.to_string()));
+        assert!(!destination.join("archives/new.zip").exists());
+        assert!(!destination.join(super::SYNC_DATABASE).exists());
+        repository::open(&destination).expect("previous backup stays valid");
+    }
 
     #[test]
     fn disk_errors_are_not_reported_as_missing_files() {
@@ -2016,6 +2508,54 @@ mod tests {
         let restored = repository::open(&destination).expect("open backup");
         assert_eq!(restored.archive_count, 1);
         assert!(verify(&destination).unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn backup_to_an_existing_backup_syncs_only_differences() {
+        let repo = repository_with_archive();
+        let target = tempfile::tempdir().unwrap();
+        let destination = target.path().join("copy");
+        backup(repo.path(), &destination).expect("backup");
+        fs::create_dir_all(destination.join("archives/zz")).unwrap();
+        fs::write(destination.join("archives/zz/old.zip"), "old").unwrap();
+        fs::write(destination.join("keep.txt"), "x").unwrap();
+        fs::write(repo.path().join("archives/new.zip"), "new").unwrap();
+
+        let plan = super::plan_backup(
+            repo.path(),
+            &destination,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect("plan");
+        assert!(plan.incremental);
+        assert_eq!((plan.copy_count, plan.delete_count), (1, 1));
+        let summary = backup(repo.path(), &destination).expect("sync");
+        assert_eq!((summary.file_count, summary.deleted_count), (1, 1));
+        assert!(destination.join("archives/new.zip").exists());
+        assert!(!destination.join("archives/zz").exists());
+        assert!(destination.join("keep.txt").exists());
+        repository::open(&destination).expect("open synced backup");
+    }
+
+    #[test]
+    fn sync_leaves_the_backup_untouched_when_it_is_unsafe() {
+        let repo = repository_with_archive();
+        let target = tempfile::tempdir().unwrap();
+        let destination = target.path().join("copy");
+        backup(repo.path(), &destination).expect("backup");
+        fs::write(destination.join("archives/extra"), "x").unwrap();
+
+        let other = repository_with_archive();
+        Connection::open(other.path().join(super::DATABASE))
+            .unwrap()
+            .execute("UPDATE archives SET archive_id = ?1", ["f".repeat(64)])
+            .unwrap();
+        assert!(backup(other.path(), &destination).is_err());
+
+        fs::remove_dir_all(repo.path().join("archives")).unwrap();
+        assert!(backup(repo.path(), &destination).is_err());
+        assert!(destination.join("archives/extra").exists());
     }
 
     #[test]
