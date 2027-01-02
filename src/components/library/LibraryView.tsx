@@ -58,9 +58,6 @@ export function LibraryView({
   const loadingMoreRef = useRef(false);
   const loadGenerationRef = useRef(0);
   const totalCountRef = useRef(0);
-  useEffect(() => {
-    if (archives === null) onCountChange(null);
-  }, [archives, onCountChange]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [convertingQueue, setConvertingQueue] = useState<ArchiveSummary[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -75,6 +72,8 @@ export function LibraryView({
     setLoadMoreError(null);
     setHasMore(true);
     setArchives(null);
+    // 別の effect で件数を消すと、取得結果より後に実行されて上書きすることがある。
+    onCountChange(null);
     listArchivePage(query, 0)
       .then((page) => {
         if (!cancelled) {
@@ -96,7 +95,7 @@ export function LibraryView({
     return () => {
       cancelled = true;
     };
-  }, [query, version, onError]);
+  }, [query, version, onError, onCountChange]);
 
   const loadNextPage = useCallback(async () => {
     if (
