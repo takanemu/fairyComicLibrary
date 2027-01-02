@@ -21,6 +21,7 @@
 - Node.js 24 以降
 - Rust stable 1.100.0
 - AppImage の実行には FUSE 2 互換ライブラリが必要です。Ubuntu 24.04 / 26.04 では `libfuse2t64` を使用してください（26.04 の標準 FUSE 3 だけでは足りません）。
+- 幅16,384pxまたは高さ8,704pxを超える画像を AVIF へ変換するには、AVIF の書き出しに対応した ImageMagick が必要です（任意）。未導入の場合は、変換を始める前に、該当する画像を元の形式のまま格納するか、変換を中止するかを確認します。変換に失敗した画像（ImageMagick のポリシーによる寸法上限を含む）は、元の形式のまま格納します。
 
 開発環境のセットアップに必要な Linux システムパッケージは、[Tauri の Linux 前提条件](https://v2.tauri.app/start/prerequisites/#linux)を参照してください。
 

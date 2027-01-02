@@ -19,6 +19,8 @@ const MAX_IMAGE_WIDTH: u32 = 20_000;
 const MAX_IMAGE_HEIGHT: u32 = 30_000;
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const AVIF_QUALITY: u8 = 70;
+const SVT_MAX_WIDTH: u32 = 16_384;
+const SVT_MAX_HEIGHT: u32 = 8_704;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 static RECOVERY_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -345,22 +347,159 @@ fn encode_avif(
         .map_err(|error| format!("AVIF変換用のPNGを書き込めませんでした: {error}"))?;
     drop(input_file);
 
-    encode(&files.input, &files.output, speed)?;
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(None);
+    let result = encode(&files.input, &files.output, speed).and_then(|()| {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let output_size = fs::metadata(&files.output)
+            .map_err(|error| format!("AVIFの出力を確認できませんでした: {error}"))?
+            .len();
+        if output_size >= bytes.len() as u64 {
+            return Ok(None);
+        }
+        let output = fs::read(&files.output)
+            .map_err(|error| format!("AVIFの出力を読み込めませんでした: {error}"))?;
+        if output.len() < 12 || &output[4..12] != b"ftypavif" {
+            return Err("有効なAVIF画像が出力されませんでした。".to_string());
+        }
+        Ok(Some(output))
+    });
+    match result {
+        // ImageMagickは任意の依存のため、失敗した画像は元のまま格納する。
+        Err(error) if exceeds_svt_limit(image.width(), image.height()) => {
+            eprintln!("寸法超過の画像をAVIFへ変換できませんでした: {error}");
+            Ok(None)
+        }
+        result => result,
     }
-    let output_size = fs::metadata(&files.output)
-        .map_err(|error| format!("avifencの出力を確認できませんでした: {error}"))?
-        .len();
-    if output_size >= bytes.len() as u64 {
-        return Ok(None);
+}
+
+fn exceeds_svt_limit(width: u32, height: u32) -> bool {
+    width > SVT_MAX_WIDTH || height > SVT_MAX_HEIGHT
+}
+
+fn imagemagick_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    // AppImage同梱のライブラリをシステムのImageMagickに読み込ませない。
+    command
+        .env_remove("LD_LIBRARY_PATH")
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+// ImageMagick 7は`magick`、6は`convert`。
+const IMAGEMAGICK_PROGRAMS: [&str; 2] = ["magick", "convert"];
+
+fn imagemagick_available() -> bool {
+    for program in IMAGEMAGICK_PROGRAMS {
+        match imagemagick_command(program).arg("-version").output() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => return result.is_ok_and(|output| output.status.success()),
+        }
     }
-    let output = fs::read(&files.output)
-        .map_err(|error| format!("avifencの出力を読み込めませんでした: {error}"))?;
-    if output.len() < 12 || &output[4..12] != b"ftypavif" {
-        return Err("avifencが有効なAVIF画像を出力しませんでした。".to_string());
+    false
+}
+
+pub fn count_images_requiring_imagemagick(root: &Path, archive_id: &str) -> Result<u64, String> {
+    if imagemagick_available() {
+        return Ok(0);
     }
-    Ok(Some(output))
+    count_oversized_images(root, archive_id)
+}
+
+fn count_oversized_images(root: &Path, archive_id: &str) -> Result<u64, String> {
+    if !is_archive_id(archive_id) {
+        return Err("アーカイブIDが不正です。".to_string());
+    }
+    let connection = Connection::open(root.join(DATABASE))
+        .map_err(|error| format!("SQLiteデータベースを開けませんでした: {error}"))?;
+    let record = load_record(&connection, archive_id)?;
+    if !is_safe_relative(&record.relative_path) {
+        return Err("アーカイブの保存先パスが不正です。".to_string());
+    }
+    let file = File::open(root.join(&record.relative_path))
+        .map_err(|error| format!("ZIPアーカイブを開けませんでした: {error}"))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|error| format!("ZIPアーカイブが不正です: {error}"))?;
+    let mut count = 0;
+    for item in plan_entries(&mut archive)? {
+        if item.avif_name.is_none() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        archive
+            .by_index(item.index)
+            .map_err(|error| format!("ZIP内のエントリーを展開できませんでした: {error}"))?
+            .take(MAX_IMAGE_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("ZIP内の画像を展開できませんでした: {error}"))?;
+        if !is_animated_png(&bytes) && needs_imagemagick(&bytes) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+// ヘッダーだけで判定する。デコード上限を超える画像は、元々変換しないので数えない。
+fn needs_imagemagick(bytes: &[u8]) -> bool {
+    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return false;
+    };
+    let (mut width, mut height) = decoder.dimensions();
+    if width > MAX_IMAGE_WIDTH
+        || height > MAX_IMAGE_HEIGHT
+        || decoder.total_bytes() > MAX_DECODE_BYTES
+    {
+        return false;
+    }
+    if matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    ) {
+        std::mem::swap(&mut width, &mut height);
+    }
+    exceeds_svt_limit(width, height)
+}
+
+fn run_imagemagick(input: &Path, output: &Path, speed: u8) -> Result<(), String> {
+    let (Some(directory), Some(input), Some(output)) =
+        (input.parent(), input.file_name(), output.file_name())
+    else {
+        return Err("AVIF変換用の一時ファイルのパスが不正です。".to_string());
+    };
+    let mut input_argument = std::ffi::OsString::from("png:");
+    input_argument.push(input);
+    let mut output_argument = std::ffi::OsString::from("avif:");
+    output_argument.push(output);
+
+    for program in IMAGEMAGICK_PROGRAMS {
+        let status = imagemagick_command(program)
+            .current_dir(directory)
+            .arg(&input_argument)
+            .args(["-define", &format!("heic:speed={}", speed.min(9))])
+            .args(["-define", "heic:chroma=420"])
+            .args(["-quality", &AVIF_QUALITY.to_string()])
+            .arg(&output_argument)
+            .status();
+        match status {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => {
+                return Err(format!(
+                    "ImageMagickのAVIFエンコードに失敗しました（終了コード: {:?}）。",
+                    status.code()
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("ImageMagickを実行できませんでした: {error}")),
+        }
+    }
+    Err("ImageMagickが見つかりません。".to_string())
 }
 
 pub fn run_avifenc(
@@ -369,6 +508,11 @@ pub fn run_avifenc(
     output: &Path,
     speed: u8,
 ) -> Result<(), String> {
+    let (width, height) = image::image_dimensions(input)
+        .map_err(|error| format!("AVIF変換用のPNGを確認できませんでした: {error}"))?;
+    if exceeds_svt_limit(width, height) {
+        return run_imagemagick(input, output, speed);
+    }
     let command = tauri_plugin_shell::ShellExt::shell(app)
         .sidecar("avifenc")
         .map_err(|error| format!("同梱avifencを起動できません: {error}"))?
@@ -2686,6 +2830,59 @@ mod tests {
             .path()
             .join(format!("archives/.staging/{id}.convert.part"))
             .exists());
+    }
+
+    #[test]
+    fn oversized_image_encoder_failure_keeps_that_image_and_continues() {
+        let (root, id) = setup(&[
+            ("tall.png", png_bytes(64, SVT_MAX_HEIGHT + 2)),
+            ("small.png", png_bytes(300, 400)),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut encode = |input: &Path, output: &Path, speed: u8| {
+            let (width, height) = image::image_dimensions(input).expect("dimensions");
+            if exceeds_svt_limit(width, height) {
+                return Err("ImageMagick failed".to_string());
+            }
+            fake_avif_encoder(input, output, speed)
+        };
+        let outcome = convert_archive(root.path(), &id, 6, &cancel, &mut encode, &mut |_| {})
+            .expect("oversized failures must not abort the conversion");
+
+        assert!(
+            matches!(
+                outcome,
+                ConvertOutcome::Converted {
+                    converted_images: 1,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn counts_only_convertible_images_over_the_encoder_limit() {
+        let (root, id) = setup(&[
+            ("tall.png", png_bytes(64, SVT_MAX_HEIGHT + 2)),
+            ("limit.png", png_bytes(64, SVT_MAX_HEIGHT)),
+            ("notes.txt", b"text".to_vec()),
+        ]);
+
+        assert_eq!(count_oversized_images(root.path(), &id), Ok(1));
+    }
+
+    #[test]
+    #[ignore = "requires ImageMagick with AVIF support"]
+    fn imagemagick_encodes_an_oversized_image() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let input = directory.path().join("in.png");
+        let output = directory.path().join("out.avif");
+        fs::write(&input, png_bytes(64, SVT_MAX_HEIGHT + 2)).expect("input");
+
+        run_imagemagick(&input, &output, 10).expect("ImageMagick");
+
+        assert_eq!(&fs::read(output).expect("output")[4..12], b"ftypavif");
     }
 
     #[test]

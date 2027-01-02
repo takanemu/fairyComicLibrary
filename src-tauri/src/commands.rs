@@ -572,6 +572,17 @@ pub async fn list_cover_candidates(
 }
 
 #[tauri::command]
+pub async fn count_images_requiring_imagemagick(
+    archive_id: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    with_exclusive_repository(&state, move |service| {
+        service.count_images_requiring_imagemagick(&archive_id)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn convert_archive(
     archive_id: String,
     avif_speed: u8,

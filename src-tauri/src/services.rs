@@ -377,6 +377,10 @@ impl LibraryService {
         })
     }
 
+    pub fn count_images_requiring_imagemagick(&self, archive_id: &str) -> Result<u64, String> {
+        conversion::count_images_requiring_imagemagick(&self.repository_root, archive_id)
+    }
+
     pub fn convert_archive(
         &self,
         archive_id: &str,

@@ -318,6 +318,9 @@ export type ConvertOutcome =
   | { status: "notSmaller"; originalSize: number; newSize: number }
   | { status: "cancelled" };
 
+export const countImagesRequiringImageMagick = (archiveId: string) =>
+  invoke<number>("count_images_requiring_imagemagick", { archiveId });
+
 export const convertArchive = (
   archiveId: string,
   avifSpeed: number,

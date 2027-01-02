@@ -100,6 +100,7 @@ pub fn run() {
             commands::list_cover_candidates,
             commands::open_in_viewer,
             commands::get_video_duration,
+            commands::count_images_requiring_imagemagick,
             commands::convert_archive,
             commands::cancel_conversion,
             commands::get_change_revision,

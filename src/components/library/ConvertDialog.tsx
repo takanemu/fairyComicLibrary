@@ -6,6 +6,7 @@ import {
   ConvertProgress,
   cancelConversion,
   convertArchive,
+  countImagesRequiringImageMagick,
   formatFileSize,
 } from "../../lib/library";
 
@@ -52,7 +53,10 @@ function resultLabel(result: ConvertResult) {
 }
 
 export function ConvertDialog({ archives, onBusyChange, onComplete, onClose }: Props) {
-  const [stage, setStage] = useState<"confirm" | "running" | "done">("confirm");
+  const [stage, setStage] = useState<"confirm" | "checking" | "oversized" | "running" | "done">(
+    "confirm",
+  );
+  const [oversizedCount, setOversizedCount] = useState(0);
   const [speed, setSpeed] = useState(6);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [progress, setProgress] = useState<ConvertProgress | null>(null);
@@ -78,7 +82,7 @@ export function ConvertDialog({ archives, onBusyChange, onComplete, onClose }: P
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        if (stage === "confirm" || stage === "done") {
+        if (stage === "confirm" || stage === "oversized" || stage === "done") {
           onClose();
         }
       }
@@ -86,6 +90,24 @@ export function ConvertDialog({ archives, onBusyChange, onComplete, onClose }: P
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [stage, onClose]);
+
+  async function checkAndStart() {
+    setStage("checking");
+    let count = 0;
+    for (const archive of archives) {
+      try {
+        count += await countImagesRequiringImageMagick(archive.archiveId);
+      } catch {
+        // 読み込めないアーカイブは、変換時に失敗理由を表示する。
+      }
+    }
+    if (count > 0) {
+      setOversizedCount(count);
+      setStage("oversized");
+    } else {
+      await start();
+    }
+  }
 
   async function start() {
     startedAt.current = Date.now();
@@ -210,10 +232,44 @@ export function ConvertDialog({ archives, onBusyChange, onComplete, onClose }: P
               </button>
               <button
                 className="rounded-lg bg-violet-500 px-4 py-2 text-xs font-medium text-white hover:bg-violet-400"
-                onClick={() => void start()}
+                onClick={() => void checkAndStart()}
                 type="button"
               >
                 {archives.length} 件の変換を開始
+              </button>
+            </div>
+          </>
+        )}
+
+        {stage === "checking" && (
+          <p className="mt-3 text-xs text-slate-300" role="status">
+            画像のサイズを確認しています…
+          </p>
+        )}
+
+        {stage === "oversized" && (
+          <>
+            <p className="mt-3 text-xs leading-5 text-amber-200">
+              ImageMagick が見つからないため、{oversizedCount} 枚の大きな画像（幅16,384px または高さ8,704px
+              を超える画像）を AVIF へ変換できません。
+            </p>
+            <p className="mt-2 text-xs leading-5 text-slate-300">
+              該当する画像を元の形式のまま格納して変換しますか？中止した場合、どのアーカイブも変更しません。
+            </p>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                className="rounded-lg border border-white/[0.08] px-4 py-2 text-xs text-slate-300 hover:bg-white/[0.05]"
+                onClick={onClose}
+                type="button"
+              >
+                変換を中止
+              </button>
+              <button
+                className="rounded-lg bg-violet-500 px-4 py-2 text-xs font-medium text-white hover:bg-violet-400"
+                onClick={() => void start()}
+                type="button"
+              >
+                そのまま格納して変換
               </button>
             </div>
           </>
